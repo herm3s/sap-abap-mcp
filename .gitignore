@@ -1,0 +1,7 @@
+/target
+.env
+*.env
+!.env.example
+systems.json
+.DS_Store
+Thumbs.db
