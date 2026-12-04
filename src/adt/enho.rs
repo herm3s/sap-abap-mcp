@@ -881,6 +881,9 @@ ENDCLASS."#;
             timeout_secs: 10,
             enho_runner_class: "ZCL_ENH_SOURCE_RUN".into(),
             enable_enho_write,
+            disable_sql: false,
+            sql_allowed_tables: vec![],
+            sql_blocked_tables: vec![],
         }
     }
 

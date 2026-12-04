@@ -332,6 +332,9 @@ mod tests {
             timeout_secs: 5,
             enho_runner_class: "ZCL_ENH_SOURCE_RUN".into(),
             enable_enho_write: false,
+            disable_sql: false,
+            sql_allowed_tables: vec![],
+            sql_blocked_tables: vec![],
         }
     }
 

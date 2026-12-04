@@ -1,4 +1,5 @@
 use crate::adt::{uri, xml};
+use crate::config::SqlPolicy;
 use crate::error::{AppError, Result};
 use crate::transport::{AdtRequest, AdtResponse, AdtTransport};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
@@ -279,6 +280,198 @@ pub async fn get_package_contents(
     }
 }
 
+pub fn extract_sql_tables(sql: &str) -> Vec<String> {
+    // Strip single-quoted string literals and SQL comments before scanning tokens.
+    let mut cleaned = String::with_capacity(sql.len());
+    let chars: Vec<char> = sql.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '\'' {
+            cleaned.push(' ');
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\'' {
+                    if i + 1 < chars.len() && chars[i + 1] == '\'' {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if chars[i] == '-' && i + 1 < chars.len() && chars[i + 1] == '-' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            cleaned.push(' ');
+            continue;
+        }
+        if chars[i] == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i = (i + 2).min(chars.len());
+            cleaned.push(' ');
+            continue;
+        }
+        cleaned.push(chars[i]);
+        i += 1;
+    }
+
+    // Separate delimiters cleanly so comma/parenthesized joins tokenize predictably.
+    let mut tokenized = String::with_capacity(cleaned.len() + 16);
+    for ch in cleaned.chars() {
+        match ch {
+            ',' | '(' | ')' => {
+                tokenized.push(' ');
+                tokenized.push(ch);
+                tokenized.push(' ');
+            }
+            _ => tokenized.push(ch),
+        }
+    }
+
+    let tokens: Vec<String> = tokenized
+        .split_whitespace()
+        .map(|s| s.to_ascii_uppercase())
+        .collect();
+
+    const STOP_WORDS: &[&str] = &[
+        "WHERE",
+        "SET",
+        "ON",
+        "INNER",
+        "LEFT",
+        "RIGHT",
+        "OUTER",
+        "FULL",
+        "CROSS",
+        "JOIN",
+        "GROUP",
+        "ORDER",
+        "HAVING",
+        "UNION",
+        "INTO",
+        "UP",
+        "FOR",
+        "CLIENT",
+        "CONNECTION",
+        "BYPASSING",
+        "USING",
+        "SELECT",
+    ];
+
+    const END_FROM_WORDS: &[&str] = &[
+        "WHERE", "GROUP", "ORDER", "HAVING", "UNION", "INTO", "UP", "FOR", "SET", "SELECT",
+    ];
+
+    let mut tables = Vec::new();
+    let mut in_from_clause = false;
+    let mut in_on_clause = false;
+    let mut idx = 0;
+    while idx < tokens.len() {
+        let cur = tokens[idx].as_str();
+        if cur == "FROM" {
+            in_from_clause = true;
+            in_on_clause = false;
+        } else if cur == "JOIN" {
+            in_on_clause = false;
+        } else if cur == "ON" {
+            in_on_clause = true;
+            idx += 1;
+            continue;
+        } else if cur == ")" {
+            in_on_clause = false;
+            idx += 1;
+            continue;
+        } else if END_FROM_WORDS.contains(&cur) {
+            in_from_clause = false;
+            in_on_clause = false;
+            idx += 1;
+            continue;
+        }
+
+        if cur == "FROM" || cur == "JOIN" || (in_from_clause && !in_on_clause && cur == ",") {
+            idx += 1;
+            while idx < tokens.len() {
+                let tok = tokens[idx].as_str();
+                if tok == "(" || tok == "," {
+                    idx += 1;
+                    continue;
+                }
+                if tok == ")" || STOP_WORDS.contains(&tok) {
+                    if tok == ")" {
+                        in_on_clause = false;
+                    } else if tok == "ON" {
+                        in_on_clause = true;
+                    } else if END_FROM_WORDS.contains(&tok) {
+                        in_from_clause = false;
+                        in_on_clause = false;
+                    }
+                    break;
+                }
+                if tok == "AS" {
+                    // Skip `AS alias`, then check whether comma follows.
+                    idx += 2;
+                    continue;
+                }
+                if tok == "TABLE" {
+                    idx += 1;
+                    continue;
+                }
+                let tbl = tok.trim_end_matches('~');
+                if !tbl.is_empty() && !tables.iter().any(|existing| existing == tbl) {
+                    tables.push(tbl.to_string());
+                }
+                idx += 1;
+                // Consume optional `AS alias` or bare alias immediately after a table name.
+                if idx < tokens.len() {
+                    let next = tokens[idx].as_str();
+                    if next == "AS" {
+                        idx += 2;
+                    } else if next != ","
+                        && next != ")"
+                        && next != "("
+                        && !STOP_WORDS.contains(&next)
+                    {
+                        idx += 1;
+                    }
+                }
+                // Comma continues to another table in `FROM t1, t2`; otherwise leave FROM/JOIN clause.
+                if idx < tokens.len() && tokens[idx] == "," {
+                    idx += 1;
+                    continue;
+                }
+                break;
+            }
+            continue;
+        }
+        idx += 1;
+    }
+
+    tables
+}
+
+pub async fn run_sql_query_checked(
+    t: &dyn AdtTransport,
+    policy: &SqlPolicy,
+    sql: &str,
+    row_number: usize,
+) -> Result<Vec<HashMap<String, String>>> {
+    if policy.disable_sql {
+        return Err(AppError::Safety(
+            "Server is running with --disable-sql; RunSqlQuery is disabled.".into(),
+        ));
+    }
+    let tables = extract_sql_tables(sql);
+    policy.check_tables(&tables)?;
+    run_sql_query(t, sql, row_number).await
+}
+
 pub async fn run_sql_query(
     t: &dyn AdtTransport,
     sql: &str,
@@ -519,6 +712,61 @@ mod tests {
                 .is_err()
         );
         assert!(t.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn extracts_sql_tables_and_enforces_sql_policy() {
+        assert_eq!(
+            extract_sql_tables("SELECT * FROM mara WHERE matnr = 'FROM FAKE'"),
+            vec!["MARA".to_string()]
+        );
+        assert_eq!(
+            extract_sql_tables(
+                "SELECT a~trkorr FROM e070 AS a LEFT OUTER JOIN e07t AS t ON t~trkorr = a~trkorr WHERE a~trkorr IN ( SELECT trkorr FROM e071 )"
+            ),
+            vec!["E070".to_string(), "E07T".to_string(), "E071".to_string()]
+        );
+        assert_eq!(
+            extract_sql_tables(
+                "SELECT * FROM ( /ns/my_tab a INNER JOIN dd02l ON dd02l~tabname = a~tab ), t000"
+            ),
+            vec![
+                "/NS/MY_TAB".to_string(),
+                "DD02L".to_string(),
+                "T000".to_string()
+            ]
+        );
+
+        let t = StubTransport::with_body(200, "<dataPreview:tableData/>");
+        let disabled = SqlPolicy {
+            disable_sql: true,
+            allowed_tables: vec![],
+            blocked_tables: vec![],
+        };
+        assert!(
+            run_sql_query_checked(&t, &disabled, "SELECT * FROM T000", 10)
+                .await
+                .is_err()
+        );
+
+        let restricted = SqlPolicy {
+            disable_sql: false,
+            allowed_tables: vec!["T000".into(), "DD02*".into()],
+            blocked_tables: vec!["PA0*".into()],
+        };
+        assert!(
+            run_sql_query_checked(&t, &restricted, "SELECT * FROM T000", 10)
+                .await
+                .is_ok()
+        );
+        assert!(run_sql_query_checked(
+            &t,
+            &restricted,
+            "SELECT * FROM T000 INNER JOIN NPAT ON 1 = 1",
+            10
+        )
+        .await
+        .is_err());
     }
 
     #[tokio::test]

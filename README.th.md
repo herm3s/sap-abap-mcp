@@ -108,6 +108,9 @@ SAP_CONNECTION_TYPE=http
 | `--timeout-secs <N>` | — | `30` | Timeout ของคำขอ HTTP เป็นวินาที (ขั้นต่ำ `1`) |
 | `--enho-runner-class <NAME>` | `SAP_ENHO_RUNNER_CLASS` | `ZCL_ENH_SOURCE_RUN` | ชื่อ ABAP helper class (`$TMP`, `IF_OO_ADT_CLASSRUN`) สำหรับ `EnhancementRead` / `EnhancementUpdate` |
 | `--enable-enho-write` | — | `false` | Flag แบบ opt-in เพื่อเปิดใช้งาน `EnhancementUpdate` (ใช้เฉพาะ DEV เท่านั้น และจะถูกปิดเสมอถ้าใส่ `--readonly`) |
+| `--disable-sql` | `SAP_DISABLE_SQL` | `false` | ปิดการใช้งาน `RunSqlQuery` ทั้งหมดและซ่อนออกจาก `tools/list` (แนะนำอย่างยิ่งบน QAS/PRD หรือระบบที่มีข้อมูลจริง/ข้อมูลส่วนบุคคล) |
+| `--sql-allowed-tables <LIST>` | `SAP_SQL_ALLOWED_TABLES` | *(ว่าง = อนุญาตทั้งหมด)* | รายชื่อตารางที่อนุญาตให้ `RunSqlQuery` อ่าน คั่นด้วย `,` (รองรับ `*` ต่อท้าย เช่น `T000,DD02*,TSTC`) |
+| `--sql-blocked-tables <LIST>` | `SAP_SQL_BLOCKED_TABLES` | *(ว่าง)* | รายชื่อตารางที่ห้าม `RunSqlQuery` อ่าน คั่นด้วย `,` (รองรับ `*` ต่อท้าย และตรวจก่อน allowlist เสมอ เช่น `PA0*,USR02`) |
 
 ---
 
@@ -121,7 +124,7 @@ SAP_CONNECTION_TYPE=http
 | `GetSource` | อ่าน Source Code ของ Program, Class (หรือ Include: `definitions`, `implementations`, `macros`, `testclasses`), Interface, Function Module, CDS View หรือ BDEF | `object_type` *(บังคับ)*, `name` *(บังคับ)*, `parent` *(สำหรับ `FUNC`)*, `include` *(สำหรับ `CLAS`)* |
 | `GetWhereUsed` | ค้นหาการใช้งาน (Where-Used List) ของ ABAP Object | `object_type` *(บังคับ)*, `name` *(บังคับ)*, `parent` |
 | `GetPackageContents` | แสดงรายการ Object ทั้งหมดภายใน Package | `package_name` *(บังคับ)*, `max_objects` *(ค่าเริ่มต้น `200`)* |
-| `RunSqlQuery` | รัน Open SQL `SELECT` แบบอ่านอย่างเดียวผ่าน ADT Data Preview (`datapreview/freestyle`) | `sql_query` *(บังคับ)*, `row_number` *(ค่าเริ่มต้น `100`)* |
+| `RunSqlQuery` | รัน Open SQL `SELECT` แบบอ่านอย่างเดียวผ่าน ADT Data Preview (`datapreview/freestyle`); ตรวจ `--sql-allowed-tables`/`--sql-blocked-tables` และถูกซ่อนเมื่อใส่ `--disable-sql` | `sql` *(บังคับ)*, `row_number` *(ค่าเริ่มต้น `100`)* |
 | `ReadAdtUri` | อ่านข้อมูลจาก `/sap/bc/adt/...` ใดๆ ด้วยเมธอด GET | `uri` *(บังคับ)*, `accept` |
 | `SyntaxCheck` | ตรวจ Syntax ของ ABAP (`abapCheckRun`) ทั้งโค้ดที่บันทึกแล้วหรือโค้ดที่ส่งตรวจก่อนบันทึก | `object_type` *(บังคับ)*, `name` *(บังคับ)*, `source`, `parent`, `version` *(ค่าเริ่มต้น `active`)* |
 | `GetInactiveObjects` | แสดงรายการ ABAP Object ที่ยังอยู่ในสถานะ Inactive ของผู้ใช้งาน | *(ไม่มี)* |
@@ -129,8 +132,8 @@ SAP_CONNECTION_TYPE=http
 | `AtcListVariants` | แสดงรายชื่อ ATC / Code Inspector Variants (จัดอันดับ `Z*`/`Y*` ขึ้นก่อน) | `filter`, `include_veri` *(ค่าเริ่มต้น `false`)* |
 | `AtcRunCheck` | รัน ATC บน Object หรือ Package พร้อมแนบโค้ดรอบบรรทัดที่มีปัญหา และคำแนะนำ `#EC`/`##` | `object_name`, `object_type`, `object_uri`, `check_variant`, `max_verdicts` *(ค่าเริ่มต้น `200`)*, `include_exempted` *(ค่าเริ่มต้น `true`)*, `include_code_snippets` *(ค่าเริ่มต้น `true`)*, `include_doc_hints` *(ค่าเริ่มต้น `true`)* |
 | `AtcGetWorklist` | ดึงผลลัพธ์ของ ATC Worklist จาก `worklist_id` ที่มีอยู่ | `worklist_id` *(บังคับ)*, `include_exempted`, `include_code_snippets`, `include_doc_hints` |
-| `TransportList` | ค้นหารายการ Transport Request จากตาราง `E070`/`E07T` | `user`, `status` (`D`/`R`/`ALL`, ค่าเริ่มต้น `D`), `category` (`K`/`W`/`ALL`, ค่าเริ่มต้น `ALL`), `filter`, `max_results` *(ค่าเริ่มต้น `50`)* |
-| `TransportGet` | ดูรายละเอียด Transport Request หรือ Task (Header, Tasks, `E071` Objects, Lock และเตือน Object ที่ Inactive) | `transport_number` *(บังคับ)*, `include_inactive_check` *(ค่าเริ่มต้น `true`)* |
+| `TransportList` | ค้นหารายการ Transport Request จากตาราง `E070`/`E07T` พร้อม fallback ไป ADT CTS API (`/sap/bc/adt/cts/transportrequests` และ `/sap/bc/adt/cts/transports?_action=FIND`) อัตโนมัติ | `user`, `status` (`D`/`R`/`ALL`, ค่าเริ่มต้น `D`), `category` (`K`/`W`/`ALL`, ค่าเริ่มต้น `ALL`), `filter`, `max_results` *(ค่าเริ่มต้น `50`)* |
+| `TransportGet` | ดูรายละเอียด Transport Request หรือ Task (Header, Tasks, `E071` Objects, Lock, Inactive warning พร้อม ADT CTS fallback) | `transport_number` *(บังคับ)*, `include_inactive_check` *(ค่าเริ่มต้น `true`)* |
 | `AtcRunTransport` | รัน ATC ตรวจ ABAP Code Objects ทั้งหมดที่อยู่ใน Transport Request หรือ Task ก่อน Release | `transport_number` *(บังคับ)*, `check_variant`, `max_verdicts` *(ค่าเริ่มต้น `500`)*, `include_exempted`, `include_code_snippets`, `include_doc_hints` |
 | `EnhancementRead` | อ่าน/Dump โค้ดของ `ENHO` (Implicit/Explicit Enhancement) ผ่าน Helper Class (`ZCL_ENH_SOURCE_RUN`) ใน SE24 | `enho_name`, `runner_class`, `max_results` *(ค่าเริ่มต้น `50`)* |
 
@@ -194,8 +197,9 @@ SAP_CONNECTION_TYPE=http
       "command": "C:\\Tools\\sap-abap-mcp\\sap-abap-mcp.exe",
       "args": [
         "--env-path=C:\\secrets\\sap-qas.env",
-        "--connection-type=http",
-        "--readonly"
+        "--connection-type=rfc",
+        "--readonly",
+        "--disable-sql"
       ]
     }
   }

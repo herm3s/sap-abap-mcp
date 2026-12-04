@@ -61,6 +61,18 @@ pub struct Cli {
     /// Opt-in flag enabling EnhancementUpdate via the SE24 $TMP helper classrun (DEV only)
     #[arg(long, default_value_t = false)]
     pub enable_enho_write: bool,
+
+    /// Disable RunSqlQuery tool completely and omit it from MCP tools/list (recommended on QAS/PRD)
+    #[arg(long, env = "SAP_DISABLE_SQL", default_value_t = false)]
+    pub disable_sql: bool,
+
+    /// Comma-separated allowed table patterns for RunSqlQuery (supports * suffix; empty = allow all unless blocked)
+    #[arg(long, env = "SAP_SQL_ALLOWED_TABLES", default_value = "")]
+    pub sql_allowed_tables: String,
+
+    /// Comma-separated blocked table patterns for RunSqlQuery (supports * suffix; checked before allowlist)
+    #[arg(long, env = "SAP_SQL_BLOCKED_TABLES", default_value = "")]
+    pub sql_blocked_tables: String,
 }
 
 #[derive(Debug, Clone)]
@@ -79,6 +91,9 @@ pub struct SapConfig {
     pub timeout_secs: u64,
     pub enho_runner_class: String,
     pub enable_enho_write: bool,
+    pub disable_sql: bool,
+    pub sql_allowed_tables: Vec<String>,
+    pub sql_blocked_tables: Vec<String>,
 }
 
 impl SapConfig {
@@ -180,6 +195,9 @@ impl SapConfig {
             }
         };
 
+        let sql_allowed_tables = parse_upper_list(&cli.sql_allowed_tables);
+        let sql_blocked_tables = parse_upper_list(&cli.sql_blocked_tables);
+
         Ok(Self {
             url,
             client,
@@ -195,6 +213,9 @@ impl SapConfig {
             timeout_secs: cli.timeout_secs.max(1),
             enho_runner_class,
             enable_enho_write: cli.enable_enho_write,
+            disable_sql: cli.disable_sql,
+            sql_allowed_tables,
+            sql_blocked_tables,
         })
     }
 
@@ -218,6 +239,79 @@ impl SapConfig {
     pub fn enho_write_enabled(&self) -> bool {
         self.enable_enho_write && !self.readonly
     }
+
+    pub fn sql_policy(&self) -> SqlPolicy {
+        SqlPolicy {
+            disable_sql: self.disable_sql,
+            allowed_tables: self.sql_allowed_tables.clone(),
+            blocked_tables: self.sql_blocked_tables.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SqlPolicy {
+    pub disable_sql: bool,
+    pub allowed_tables: Vec<String>,
+    pub blocked_tables: Vec<String>,
+}
+
+impl SqlPolicy {
+    pub fn check_tables(&self, tables: &[String]) -> Result<()> {
+        if self.disable_sql {
+            return Err(AppError::Safety(
+                "Server is running with --disable-sql; RunSqlQuery is disabled.".into(),
+            ));
+        }
+
+        let has_rules = !self.allowed_tables.is_empty() || !self.blocked_tables.is_empty();
+        if !has_rules {
+            return Ok(());
+        }
+
+        if tables.is_empty() {
+            return Err(AppError::Safety(
+                "Could not identify target table(s) in SQL query; blocked by SQL table policy."
+                    .into(),
+            ));
+        }
+
+        for raw in tables {
+            let table = raw.trim().to_ascii_uppercase();
+            if table.is_empty() {
+                continue;
+            }
+            if self
+                .blocked_tables
+                .iter()
+                .any(|pattern| glob_match(pattern, &table))
+            {
+                return Err(AppError::Safety(format!(
+                    "Access to table '{table}' is blocked by --sql-blocked-tables policy."
+                )));
+            }
+            if !self.allowed_tables.is_empty()
+                && !self
+                    .allowed_tables
+                    .iter()
+                    .any(|pattern| glob_match(pattern, &table))
+            {
+                return Err(AppError::Safety(format!(
+                    "Table '{table}' is not in allowed --sql-allowed-tables [{}].",
+                    self.allowed_tables.join(", ")
+                )));
+            }
+        }
+
+        Ok(())
+    }
+}
+
+fn parse_upper_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 #[derive(Debug, Clone)]
@@ -359,5 +453,27 @@ mod tests {
     fn allows_tmp_without_transport() {
         let p = policy();
         assert!(p.check_write("$TMP", "ZTEST_PROG", None).is_ok());
+    }
+
+    #[test]
+    fn sql_policy_enforces_disable_allow_and_block_rules() {
+        let disabled = SqlPolicy {
+            disable_sql: true,
+            allowed_tables: vec![],
+            blocked_tables: vec![],
+        };
+        assert!(disabled.check_tables(&["T000".into()]).is_err());
+
+        let rules = SqlPolicy {
+            disable_sql: false,
+            allowed_tables: vec!["T000".into(), "DD02*".into()],
+            blocked_tables: vec!["DD02T".into(), "PA0*".into()],
+        };
+        assert!(rules.check_tables(&["t000".into()]).is_ok());
+        assert!(rules.check_tables(&["DD02L".into()]).is_ok());
+        assert!(rules.check_tables(&["DD02T".into()]).is_err());
+        assert!(rules.check_tables(&["PA0002".into()]).is_err());
+        assert!(rules.check_tables(&["MARA".into()]).is_err());
+        assert!(rules.check_tables(&[]).is_err());
     }
 }

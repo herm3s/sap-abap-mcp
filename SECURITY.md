@@ -20,7 +20,9 @@ SAP NetWeaver RFC SDK binaries (`sapnwrfc.dll` on Windows, `libsapnwrfc.so` on L
 
 This server provides built-in guardrails in `SafetyPolicy` (`src/config.rs`) that should be enabled according to environment sensitivity:
 
-- **QAS / Production / Verification systems:** Always pass `--readonly` so write and activation tools are disabled and never exposed to the MCP client.
+- **QAS / Production / Verification systems:**
+  - Always pass `--readonly` so write and activation tools are disabled and never exposed to the MCP client.
+  - Also pass **`--disable-sql`** on QAS/PRD or any system containing real personal, patient, financial, or HR data so AI clients cannot query sensitive database tables via `RunSqlQuery`. If SQL access is required on non-production systems, restrict tables with `--sql-allowed-tables` (e.g. `T000,DD02*,TSTC`) or `--sql-blocked-tables` (e.g. `PA0*,USR02`).
 - **Development systems:**
   - Restrict target packages with `--write-packages` (default: `Z*,Y*,$TMP`). Narrow this further (for example `--write-packages=ZMYPROJ*,$TMP`) to prevent unintended edits to unrelated customer packages.
   - Keep `--require-transport=true` (the default) so transportable packages require an explicit transport request number.

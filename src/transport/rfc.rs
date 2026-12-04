@@ -1034,13 +1034,13 @@ mod tests {
     #[test]
     fn extracts_cookies_and_assembles_stateful_headers() {
         let set_cookies = vec![
-            "SAP_SESSIONID_ED1_200=abc123%3D%3D; path=/; HttpOnly; Secure".to_string(),
-            "sap-usercontext=sap-client=200; path=/".to_string(),
+            "SAP_SESSIONID_DEV_100=abc123%3D%3D; path=/; HttpOnly; Secure".to_string(),
+            "sap-usercontext=sap-client=100; path=/".to_string(),
         ];
         let cookie_hdr = extract_cookie_header(&set_cookies).unwrap();
         assert_eq!(
             cookie_hdr,
-            "SAP_SESSIONID_ED1_200=abc123%3D%3D; sap-usercontext=sap-client=200"
+            "SAP_SESSIONID_DEV_100=abc123%3D%3D; sap-usercontext=sap-client=100"
         );
 
         let req = AdtRequest::put("/sap/bc/adt/programs/programs/ZTEST/source/main")

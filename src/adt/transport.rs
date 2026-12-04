@@ -1,7 +1,8 @@
 use crate::adt::atc::{encode_uri_component, AtcTarget};
 use crate::adt::read::{get_inactive_objects, run_sql_query};
+use crate::adt::xml::{extract_tag_text, find_elements_attrs, parse_attributes};
 use crate::error::{AppError, Result};
-use crate::transport::AdtTransport;
+use crate::transport::{AdtRequest, AdtTransport};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -228,7 +229,203 @@ fn col(row: &HashMap<String, String>, name: &str) -> String {
     row.get(name).cloned().unwrap_or_default()
 }
 
-/// List top-level transport requests from `E070` LEFT OUTER JOIN `E07T`.
+fn is_datapreview_fallback_error(err: &AppError) -> bool {
+    matches!(
+        err,
+        AppError::Http { status, .. } if matches!(*status, 400 | 403 | 404 | 405 | 501)
+    )
+}
+
+fn parse_cts_timestamp(raw: &str) -> (String, String) {
+    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() >= 14 {
+        (digits[0..8].to_string(), digits[8..14].to_string())
+    } else if digits.len() >= 8 {
+        (digits[0..8].to_string(), String::new())
+    } else {
+        (String::new(), String::new())
+    }
+}
+
+fn apply_transport_filters(
+    items: Vec<TransportSummary>,
+    clean_user: &str,
+    clean_status: &str,
+    clean_category: &str,
+    filter: &str,
+    limit: usize,
+) -> Vec<TransportSummary> {
+    let filter_lower = filter.trim().to_ascii_lowercase();
+    let mut out: Vec<TransportSummary> = items
+        .into_iter()
+        .filter(|item| {
+            if clean_user != "*" && !item.owner.eq_ignore_ascii_case(clean_user) {
+                return false;
+            }
+            if clean_status != "ALL" && !item.status_code.eq_ignore_ascii_case(clean_status) {
+                return false;
+            }
+            if clean_category != "ALL" && !item.function_code.eq_ignore_ascii_case(clean_category) {
+                return false;
+            }
+            if !filter_lower.is_empty()
+                && !item.number.to_ascii_lowercase().contains(&filter_lower)
+                && !item
+                    .description
+                    .to_ascii_lowercase()
+                    .contains(&filter_lower)
+            {
+                return false;
+            }
+            true
+        })
+        .collect();
+
+    out.sort_by(|a, b| {
+        b.date
+            .cmp(&a.date)
+            .then_with(|| b.time.cmp(&a.time))
+            .then_with(|| b.number.cmp(&a.number))
+    });
+    out.truncate(limit);
+    out
+}
+
+fn parse_cts_req_headers_xml(xml: &str) -> Vec<TransportSummary> {
+    static HEADER_RE: OnceLock<Regex> = OnceLock::new();
+    let re = HEADER_RE
+        .get_or_init(|| Regex::new(r"(?is)<CTS_REQ_HEADER\b[^>]*>(.*?)</CTS_REQ_HEADER>").unwrap());
+
+    re.captures_iter(xml)
+        .filter_map(|cap| {
+            let body = &cap[1];
+            let number = extract_tag_text(body, "TRKORR")?.trim().to_string();
+            if number.is_empty() {
+                return None;
+            }
+            Some(TransportSummary {
+                number,
+                function_code: extract_tag_text(body, "TRFUNCTION").unwrap_or_default(),
+                status_code: extract_tag_text(body, "TRSTATUS").unwrap_or_default(),
+                target: extract_tag_text(body, "TARSYSTEM").unwrap_or_default(),
+                owner: extract_tag_text(body, "AS4USER").unwrap_or_default(),
+                date: extract_tag_text(body, "AS4DATE").unwrap_or_default(),
+                time: extract_tag_text(body, "AS4TIME").unwrap_or_default(),
+                description: extract_tag_text(body, "AS4TEXT").unwrap_or_default(),
+            })
+        })
+        .collect()
+}
+
+fn parse_tm_request_summaries(xml: &str) -> Vec<TransportSummary> {
+    find_elements_attrs(xml, "request")
+        .into_iter()
+        .filter_map(|attrs| {
+            let number = attrs.get("number").cloned().unwrap_or_default();
+            if number.is_empty() {
+                return None;
+            }
+            let (date, time) = attrs
+                .get("lastchanged_timestamp")
+                .map(|s| parse_cts_timestamp(s))
+                .unwrap_or_default();
+            Some(TransportSummary {
+                number,
+                function_code: attrs.get("type").cloned().unwrap_or_default(),
+                status_code: attrs.get("status").cloned().unwrap_or_default(),
+                target: attrs.get("target").cloned().unwrap_or_default(),
+                owner: attrs.get("owner").cloned().unwrap_or_default(),
+                date,
+                time,
+                description: attrs.get("desc").cloned().unwrap_or_default(),
+            })
+        })
+        .collect()
+}
+
+async fn list_transports_via_cts_api(
+    t: &dyn AdtTransport,
+    clean_user: &str,
+    clean_status: &str,
+    clean_category: &str,
+    filter: &str,
+    limit: usize,
+) -> Result<Vec<TransportSummary>> {
+    // Fallback 1: Modern ADT Transport Organizer endpoint (/sap/bc/adt/cts/transportrequests)
+    let mut req1 = AdtRequest::get("/sap/bc/adt/cts/transportrequests")
+        .with_param("targets", "true")
+        .with_header(
+            "Accept",
+            "application/vnd.sap.adt.transportorganizer.v1+xml, application/xml, */*",
+        );
+    if clean_user != "*" {
+        req1 = req1.with_param("user", clean_user);
+    }
+    if clean_status != "ALL" {
+        req1 = req1.with_param("status", clean_status);
+    }
+    match t.request(req1).await {
+        Ok(resp) if resp.status < 400 => {
+            let parsed = parse_tm_request_summaries(&resp.body);
+            if !parsed.is_empty() || resp.body.contains("tm:") {
+                return Ok(apply_transport_filters(
+                    parsed,
+                    clean_user,
+                    clean_status,
+                    clean_category,
+                    filter,
+                    limit,
+                ));
+            }
+        }
+        Ok(resp) if !matches!(resp.status, 400 | 404 | 405 | 501) => {
+            return Err(AppError::Http {
+                status: resp.status,
+                message: resp.status_text,
+            });
+        }
+        Err(e) if !is_datapreview_fallback_error(&e) => return Err(e),
+        _ => {}
+    }
+
+    // Fallback 2: Classic ECC CTS endpoint (/sap/bc/adt/cts/transports?_action=FIND)
+    let trfunction = if clean_category == "ALL" {
+        "*"
+    } else {
+        clean_category
+    };
+    let mut req2 = AdtRequest::get("/sap/bc/adt/cts/transports")
+        .with_param("_action", "FIND")
+        .with_param("trfunction", trfunction)
+        .with_header("Accept", "application/vnd.sap.as+xml, application/xml, */*");
+    if clean_user == "*" {
+        req2 = req2.with_param("user", "*");
+    } else {
+        req2 = req2.with_param("user", clean_user);
+    }
+
+    let resp2 = t.request(req2).await?;
+    if resp2.status >= 400 {
+        return Err(AppError::Http {
+            status: resp2.status,
+            message: format!(
+                "CTS transport list fallback failed with HTTP {}: {}",
+                resp2.status, resp2.status_text
+            ),
+        });
+    }
+    let parsed = parse_cts_req_headers_xml(&resp2.body);
+    Ok(apply_transport_filters(
+        parsed,
+        clean_user,
+        clean_status,
+        clean_category,
+        filter,
+        limit,
+    ))
+}
+
+/// List top-level transport requests (`E070`/`E07T` SQL with ADT CTS API fallbacks).
 pub async fn list_transports(
     t: &dyn AdtTransport,
     default_user: &str,
@@ -272,34 +469,46 @@ pub async fn list_transports(
         where_clauses.join(" AND ")
     );
 
-    let mut rows = run_sql_query(t, &sql, fetch_rows).await?;
-
-    let filter_lower = filter.trim().to_ascii_lowercase();
-    if !filter_lower.is_empty() {
-        rows.retain(|r| {
-            col(r, "TRKORR")
-                .to_ascii_lowercase()
-                .contains(&filter_lower)
-                || col(r, "AS4TEXT")
-                    .to_ascii_lowercase()
-                    .contains(&filter_lower)
-        });
-    }
-    rows.truncate(limit);
-
-    let transports = rows
-        .into_iter()
-        .map(|r| TransportSummary {
-            number: col(&r, "TRKORR"),
-            function_code: col(&r, "TRFUNCTION"),
-            status_code: col(&r, "TRSTATUS"),
-            target: col(&r, "TARSYSTEM"),
-            owner: col(&r, "AS4USER"),
-            date: col(&r, "AS4DATE"),
-            time: col(&r, "AS4TIME"),
-            description: col(&r, "AS4TEXT"),
-        })
-        .collect::<Vec<_>>();
+    let transports = match run_sql_query(t, &sql, fetch_rows).await {
+        Ok(mut rows) => {
+            let filter_lower = filter.trim().to_ascii_lowercase();
+            if !filter_lower.is_empty() {
+                rows.retain(|r| {
+                    col(r, "TRKORR")
+                        .to_ascii_lowercase()
+                        .contains(&filter_lower)
+                        || col(r, "AS4TEXT")
+                            .to_ascii_lowercase()
+                            .contains(&filter_lower)
+                });
+            }
+            rows.truncate(limit);
+            rows.into_iter()
+                .map(|r| TransportSummary {
+                    number: col(&r, "TRKORR"),
+                    function_code: col(&r, "TRFUNCTION"),
+                    status_code: col(&r, "TRSTATUS"),
+                    target: col(&r, "TARSYSTEM"),
+                    owner: col(&r, "AS4USER"),
+                    date: col(&r, "AS4DATE"),
+                    time: col(&r, "AS4TIME"),
+                    description: col(&r, "AS4TEXT"),
+                })
+                .collect::<Vec<_>>()
+        }
+        Err(e) if is_datapreview_fallback_error(&e) => {
+            list_transports_via_cts_api(
+                t,
+                &clean_user,
+                &clean_status,
+                &clean_category,
+                filter,
+                limit,
+            )
+            .await?
+        }
+        Err(e) => return Err(e),
+    };
 
     Ok(TransportListResult {
         user: clean_user,
@@ -308,6 +517,285 @@ pub async fn list_transports(
         count: transports.len(),
         transports,
     })
+}
+
+struct RawTransportObject {
+    trkorr: String,
+    pgmid: String,
+    object: String,
+    name: String,
+    lock_flag: String,
+}
+
+async fn assemble_transport_detail(
+    t: &dyn AdtTransport,
+    header: TransportHeader,
+    tasks: Vec<TransportTask>,
+    raw_objects: Vec<RawTransportObject>,
+    include_inactive_check: bool,
+) -> TransportDetail {
+    let mut inactive_set = HashSet::new();
+    if include_inactive_check {
+        if let Ok(items) = get_inactive_objects(t).await {
+            for item in items {
+                let n = item.name.trim().to_ascii_uppercase();
+                if !n.is_empty() {
+                    inactive_set.insert(n);
+                }
+            }
+        }
+    }
+
+    let mut atc_targets = Vec::new();
+    let mut seen_target_uris = HashSet::new();
+    let mut skipped_objects = Vec::new();
+    let mut seen_skipped = HashSet::new();
+    let mut objects = Vec::with_capacity(raw_objects.len());
+    let mut inactive_in_transport = Vec::new();
+    let mut seen_inactive = HashSet::new();
+
+    for r in raw_objects {
+        let name_clean = r.name.trim().to_string();
+        let upper_name = name_clean.to_ascii_uppercase();
+        let first_token = name_clean
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase();
+
+        let is_inactive = include_inactive_check
+            && (inactive_set.contains(&upper_name)
+                || (!first_token.is_empty() && inactive_set.contains(&first_token)));
+
+        let mapped = map_e071_to_atc_target(&r.pgmid, &r.object, &name_clean);
+        let atc_checkable = mapped.is_some();
+
+        if let Some(tgt) = mapped {
+            if seen_target_uris.insert(tgt.uri.clone()) {
+                atc_targets.push(tgt);
+            }
+        } else {
+            let skip_key = format!("{}|{}|{name_clean}", r.pgmid, r.object);
+            if seen_skipped.insert(skip_key) {
+                skipped_objects.push(SkippedObject {
+                    pgmid: r.pgmid.clone(),
+                    object: r.object.clone(),
+                    name: name_clean.clone(),
+                });
+            }
+        }
+
+        if is_inactive {
+            let label = format!("{} {} {name_clean}", r.pgmid, r.object);
+            if seen_inactive.insert(label.clone()) {
+                inactive_in_transport.push(label);
+            }
+        }
+
+        objects.push(TransportObject {
+            trkorr: r.trkorr,
+            pgmid: r.pgmid,
+            object: r.object,
+            name: name_clean,
+            locked: !r.lock_flag.trim().is_empty(),
+            lock_flag: r.lock_flag,
+            inactive: is_inactive,
+            atc_checkable,
+        });
+    }
+
+    TransportDetail {
+        header,
+        tasks,
+        objects,
+        inactive_in_transport,
+        atc_targets,
+        skipped_objects,
+    }
+}
+
+fn parse_tm_transport_detail(
+    xml: &str,
+    tr: &str,
+) -> Result<(TransportHeader, Vec<TransportTask>, Vec<RawTransportObject>)> {
+    let req_attrs = find_elements_attrs(xml, "request")
+        .into_iter()
+        .find(|a| {
+            a.get("number")
+                .map(|s| s.eq_ignore_ascii_case(tr))
+                .unwrap_or(false)
+        })
+        .or_else(|| find_elements_attrs(xml, "request").into_iter().next())
+        .ok_or_else(|| {
+            AppError::Validation(format!("Transport \"{tr}\" not found in CTS response."))
+        })?;
+
+    let (date, time) = req_attrs
+        .get("lastchanged_timestamp")
+        .map(|s| parse_cts_timestamp(s))
+        .unwrap_or_default();
+
+    let header = TransportHeader {
+        number: req_attrs
+            .get("number")
+            .cloned()
+            .unwrap_or_else(|| tr.to_string()),
+        function_code: req_attrs.get("type").cloned().unwrap_or_default(),
+        status_code: req_attrs.get("status").cloned().unwrap_or_default(),
+        target: req_attrs.get("target").cloned().unwrap_or_default(),
+        owner: req_attrs.get("owner").cloned().unwrap_or_default(),
+        date,
+        time,
+        parent_number: req_attrs.get("parent").cloned().unwrap_or_default(),
+        description: req_attrs.get("desc").cloned().unwrap_or_default(),
+    };
+
+    let tasks: Vec<TransportTask> = find_elements_attrs(xml, "task")
+        .into_iter()
+        .map(|ta| {
+            let (td, _) = ta
+                .get("lastchanged_timestamp")
+                .map(|s| parse_cts_timestamp(s))
+                .unwrap_or_default();
+            TransportTask {
+                number: ta.get("number").cloned().unwrap_or_default(),
+                function_code: ta.get("type").cloned().unwrap_or_else(|| "S".into()),
+                status_code: ta.get("status").cloned().unwrap_or_default(),
+                owner: ta.get("owner").cloned().unwrap_or_default(),
+                date: td,
+                description: ta.get("desc").cloned().unwrap_or_default(),
+            }
+        })
+        .collect();
+
+    // Extract abap_object items scoped per task/request so trkorr column stays accurate.
+    static OBJECT_SCOPE_RE: OnceLock<Regex> = OnceLock::new();
+    let scope_re = OBJECT_SCOPE_RE.get_or_init(|| {
+        Regex::new(r"(?is)<(?:tm:)?(task|request)\b([^>]*)>(.*?)</(?:tm:)?(?:task|request)>")
+            .unwrap()
+    });
+    let mut raw_objects = Vec::new();
+    for cap in scope_re.captures_iter(xml) {
+        let tag_kind = &cap[1];
+        if tag_kind.eq_ignore_ascii_case("task") {
+            let ta = parse_attributes(&cap[2]);
+            let t_num = ta
+                .get("number")
+                .cloned()
+                .unwrap_or_else(|| header.number.clone());
+            for oa in find_elements_attrs(&cap[3], "abap_object") {
+                let name = oa.get("name").cloned().unwrap_or_default();
+                let obj = oa.get("type").cloned().unwrap_or_default();
+                if name.is_empty() && obj.is_empty() {
+                    continue;
+                }
+                raw_objects.push(RawTransportObject {
+                    trkorr: t_num.clone(),
+                    pgmid: oa.get("pgmid").cloned().unwrap_or_else(|| "R3TR".into()),
+                    object: obj,
+                    name,
+                    lock_flag: oa.get("lock_status").cloned().unwrap_or_default(),
+                });
+            }
+        }
+    }
+    if raw_objects.is_empty() {
+        for oa in find_elements_attrs(xml, "abap_object") {
+            let name = oa.get("name").cloned().unwrap_or_default();
+            let obj = oa.get("type").cloned().unwrap_or_default();
+            if name.is_empty() && obj.is_empty() {
+                continue;
+            }
+            raw_objects.push(RawTransportObject {
+                trkorr: oa
+                    .get("request")
+                    .cloned()
+                    .unwrap_or_else(|| header.number.clone()),
+                pgmid: oa.get("pgmid").cloned().unwrap_or_else(|| "R3TR".into()),
+                object: obj,
+                name,
+                lock_flag: oa.get("lock_status").cloned().unwrap_or_default(),
+            });
+        }
+    }
+
+    Ok((header, tasks, raw_objects))
+}
+
+async fn get_transport_via_cts_api(
+    t: &dyn AdtTransport,
+    tr: &str,
+    include_inactive_check: bool,
+) -> Result<TransportDetail> {
+    let encoded_tr = encode_uri_component(tr);
+    let req1 = AdtRequest::get(format!("/sap/bc/adt/cts/transportrequests/{encoded_tr}"))
+        .with_header(
+            "Accept",
+            "application/vnd.sap.adt.transportorganizer.v1+xml, application/xml, */*",
+        );
+
+    match t.request(req1).await {
+        Ok(resp) if resp.status < 400 => {
+            if let Ok((header, tasks, raw_objects)) = parse_tm_transport_detail(&resp.body, tr) {
+                return Ok(assemble_transport_detail(
+                    t,
+                    header,
+                    tasks,
+                    raw_objects,
+                    include_inactive_check,
+                )
+                .await);
+            }
+        }
+        Ok(resp) if !matches!(resp.status, 400 | 404 | 405 | 501) => {
+            return Err(AppError::Http {
+                status: resp.status,
+                message: resp.status_text,
+            });
+        }
+        Err(e) if !is_datapreview_fallback_error(&e) => return Err(e),
+        _ => {}
+    }
+
+    // Classic ECC CTS fallback only gives request headers via FIND.
+    let req2 = AdtRequest::get("/sap/bc/adt/cts/transports")
+        .with_param("_action", "FIND")
+        .with_param("trfunction", "*")
+        .with_param("user", "*")
+        .with_header("Accept", "application/vnd.sap.as+xml, application/xml, */*");
+    let resp2 = t.request(req2).await?;
+    if resp2.status >= 400 {
+        return Err(AppError::Http {
+            status: resp2.status,
+            message: format!(
+                "CTS transport detail fallback failed with HTTP {}",
+                resp2.status
+            ),
+        });
+    }
+
+    let found = parse_cts_req_headers_xml(&resp2.body)
+        .into_iter()
+        .find(|h| h.number.eq_ignore_ascii_case(tr))
+        .ok_or_else(|| {
+            AppError::Validation(format!(
+                "Transport \"{tr}\" was not found via CTS FIND fallback (on this ECC system, E071 object list also requires SAP datapreview SQL access)."
+            ))
+        })?;
+
+    let header = TransportHeader {
+        number: found.number,
+        function_code: found.function_code,
+        status_code: found.status_code,
+        target: found.target,
+        owner: found.owner,
+        date: found.date,
+        time: found.time,
+        parent_number: String::new(),
+        description: found.description,
+    };
+
+    Ok(assemble_transport_detail(t, header, Vec::new(), Vec::new(), include_inactive_check).await)
 }
 
 /// Retrieve details, tasks, objects, inactive flags, and ATC-checkable targets of a TR/Task.
@@ -325,7 +813,13 @@ pub async fn get_transport(
          ORDER BY a~TRKORR"
     );
 
-    let meta_rows = run_sql_query(t, &header_sql, 100).await?;
+    let meta_rows = match run_sql_query(t, &header_sql, 100).await {
+        Ok(rows) => rows,
+        Err(e) if is_datapreview_fallback_error(&e) => {
+            return get_transport_via_cts_api(t, &tr, include_inactive_check).await;
+        }
+        Err(e) => return Err(e),
+    };
     let header_row = meta_rows
         .iter()
         .find(|r| col(r, "TRKORR") == tr)
@@ -353,81 +847,6 @@ pub async fn get_transport(
     );
     let obj_rows = run_sql_query(t, &obj_sql, 1000).await?;
 
-    let mut inactive_set = HashSet::new();
-    if include_inactive_check {
-        if let Ok(items) = get_inactive_objects(t).await {
-            for item in items {
-                let n = item.name.trim().to_ascii_uppercase();
-                if !n.is_empty() {
-                    inactive_set.insert(n);
-                }
-            }
-        }
-    }
-
-    let mut atc_targets = Vec::new();
-    let mut seen_target_uris = HashSet::new();
-    let mut skipped_objects = Vec::new();
-    let mut seen_skipped = HashSet::new();
-    let mut objects = Vec::with_capacity(obj_rows.len());
-    let mut inactive_in_transport = Vec::new();
-    let mut seen_inactive = HashSet::new();
-
-    for r in &obj_rows {
-        let pgmid = col(r, "PGMID");
-        let object = col(r, "OBJECT");
-        let name_clean = col(r, "OBJ_NAME").trim().to_string();
-        let lock_flag = col(r, "LOCKFLAG");
-        let trkorr = col(r, "TRKORR");
-
-        let upper_name = name_clean.to_ascii_uppercase();
-        let first_token = name_clean
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .to_ascii_uppercase();
-
-        let is_inactive = include_inactive_check
-            && (inactive_set.contains(&upper_name)
-                || (!first_token.is_empty() && inactive_set.contains(&first_token)));
-
-        let mapped = map_e071_to_atc_target(&pgmid, &object, &name_clean);
-        let atc_checkable = mapped.is_some();
-
-        if let Some(tgt) = mapped {
-            if seen_target_uris.insert(tgt.uri.clone()) {
-                atc_targets.push(tgt);
-            }
-        } else {
-            let skip_key = format!("{pgmid}|{object}|{name_clean}");
-            if seen_skipped.insert(skip_key) {
-                skipped_objects.push(SkippedObject {
-                    pgmid: pgmid.clone(),
-                    object: object.clone(),
-                    name: name_clean.clone(),
-                });
-            }
-        }
-
-        if is_inactive {
-            let label = format!("{pgmid} {object} {name_clean}");
-            if seen_inactive.insert(label.clone()) {
-                inactive_in_transport.push(label);
-            }
-        }
-
-        objects.push(TransportObject {
-            trkorr,
-            pgmid,
-            object,
-            name: name_clean,
-            locked: !lock_flag.trim().is_empty(),
-            lock_flag,
-            inactive: is_inactive,
-            atc_checkable,
-        });
-    }
-
     let header = TransportHeader {
         number: col(header_row, "TRKORR"),
         function_code: col(header_row, "TRFUNCTION"),
@@ -452,14 +871,18 @@ pub async fn get_transport(
         })
         .collect();
 
-    Ok(TransportDetail {
-        header,
-        tasks,
-        objects,
-        inactive_in_transport,
-        atc_targets,
-        skipped_objects,
-    })
+    let raw_objects = obj_rows
+        .into_iter()
+        .map(|r| RawTransportObject {
+            trkorr: col(&r, "TRKORR"),
+            pgmid: col(&r, "PGMID"),
+            object: col(&r, "OBJECT"),
+            name: col(&r, "OBJ_NAME"),
+            lock_flag: col(&r, "LOCKFLAG"),
+        })
+        .collect();
+
+    Ok(assemble_transport_detail(t, header, tasks, raw_objects, include_inactive_check).await)
 }
 
 fn format_date(d: &str) -> String {
@@ -738,5 +1161,97 @@ mod tests {
         assert!(validate_category("T").is_err());
         assert_eq!(validate_category("k").unwrap(), "K");
         assert_eq!(validate_category("").unwrap(), "ALL");
+    }
+
+    struct StubCtsTransport {
+        supports_transportrequests: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl AdtTransport for StubCtsTransport {
+        async fn request(&self, req: AdtRequest) -> Result<crate::transport::AdtResponse> {
+            use crate::transport::AdtResponse;
+            if req.url.contains("datapreview/freestyle") {
+                return Err(AppError::Http {
+                    status: 403,
+                    message: "Forbidden datapreview".into(),
+                });
+            }
+            if req.url == "/sap/bc/adt/cts/transportrequests" {
+                if !self.supports_transportrequests {
+                    return Err(AppError::Http {
+                        status: 404,
+                        message: "Not found".into(),
+                    });
+                }
+                return Ok(AdtResponse {
+                    status: 200,
+                    status_text: "OK".into(),
+                    headers: HashMap::new(),
+                    body: r#"<tm:root xmlns:tm="http://www.sap.com/cts/adt/tm"><tm:workbench><tm:modifiable><tm:request tm:number="DEVK900123" tm:type="K" tm:status="D" tm:owner="DEVUSER" tm:target="QAS" tm:desc="Modern CTS TR" tm:lastchanged_timestamp="20261204101500"/></tm:modifiable></tm:workbench></tm:root>"#.into(),
+                });
+            }
+            if req.url == "/sap/bc/adt/cts/transportrequests/DEVK900123" {
+                if !self.supports_transportrequests {
+                    return Err(AppError::Http {
+                        status: 404,
+                        message: "Not found".into(),
+                    });
+                }
+                return Ok(AdtResponse {
+                    status: 200,
+                    status_text: "OK".into(),
+                    headers: HashMap::new(),
+                    body: r#"<tm:request tm:number="DEVK900123" tm:type="K" tm:status="D" tm:owner="DEVUSER" tm:target="QAS" tm:desc="Modern CTS TR" tm:lastchanged_timestamp="20261204101500"><tm:task tm:number="DEVK900124" tm:type="S" tm:status="D" tm:owner="DEVUSER" tm:desc="Task 1"><tm:abap_object tm:pgmid="R3TR" tm:type="PROG" tm:name="ZMY_REP" tm:lock_status="X"/></tm:task></tm:request>"#.into(),
+                });
+            }
+            if req.url == "/sap/bc/adt/cts/transports" {
+                return Ok(AdtResponse {
+                    status: 200,
+                    status_text: "OK".into(),
+                    headers: HashMap::new(),
+                    body: r#"<asx:abap xmlns:asx="http://www.sap.com/abapxml"><asx:values><DATA><CTS_REQ_HEADER><TRKORR>DEVK900010</TRKORR><TRFUNCTION>K</TRFUNCTION><TRSTATUS>D</TRSTATUS><TARSYSTEM>QAS</TARSYSTEM><AS4USER>DEVUSER</AS4USER><AS4DATE>2026-12-01</AS4DATE><AS4TIME>09:00:00</AS4TIME><AS4TEXT>ECC Workbench TR</AS4TEXT></CTS_REQ_HEADER></DATA></asx:values></asx:abap>"#.into(),
+                });
+            }
+            Ok(AdtResponse {
+                status: 200,
+                status_text: "OK".into(),
+                headers: HashMap::new(),
+                body: String::new(),
+            })
+        }
+
+        async fn close(&self) {}
+    }
+
+    #[tokio::test]
+    async fn falls_back_to_cts_transportrequests_and_ecc_cts_find() {
+        let modern = StubCtsTransport {
+            supports_transportrequests: true,
+        };
+        let list_modern = list_transports(&modern, "DEVUSER", None, "D", "K", "", 10)
+            .await
+            .unwrap();
+        assert_eq!(list_modern.count, 1);
+        assert_eq!(list_modern.transports[0].number, "DEVK900123");
+
+        let detail_modern = get_transport(&modern, "DEVK900123", false).await.unwrap();
+        assert_eq!(detail_modern.tasks.len(), 1);
+        assert_eq!(detail_modern.objects.len(), 1);
+        assert_eq!(detail_modern.atc_targets.len(), 1);
+        assert_eq!(detail_modern.atc_targets[0].name, "ZMY_REP");
+
+        let ecc = StubCtsTransport {
+            supports_transportrequests: false,
+        };
+        let list_ecc = list_transports(&ecc, "DEVUSER", Some("*"), "D", "ALL", "ecc", 10)
+            .await
+            .unwrap();
+        assert_eq!(list_ecc.count, 1);
+        assert_eq!(list_ecc.transports[0].number, "DEVK900010");
+
+        let detail_ecc = get_transport(&ecc, "DEVK900010", false).await.unwrap();
+        assert_eq!(detail_ecc.header.owner, "DEVUSER");
+        assert_eq!(detail_ecc.header.description, "ECC Workbench TR");
     }
 }

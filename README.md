@@ -100,6 +100,9 @@ All flags match [`src/config.rs`](src/config.rs):
 | `--timeout-secs <N>` | — | `30` | HTTP request timeout in seconds (minimum `1`) |
 | `--enho-runner-class <NAME>` | `SAP_ENHO_RUNNER_CLASS` | `ZCL_ENH_SOURCE_RUN` | Optional SE24 `$TMP` helper class implementing `IF_OO_ADT_CLASSRUN` for `EnhancementRead` / `EnhancementUpdate` |
 | `--enable-enho-write` | — | `false` | Opt-in flag to expose `EnhancementUpdate` (DEV systems only; ignored if `--readonly` is set) |
+| `--disable-sql` | `SAP_DISABLE_SQL` | `false` | Disable `RunSqlQuery` completely and omit it from `tools/list` (strongly recommended on QAS/PRD or systems containing sensitive PII/patient/HR data) |
+| `--sql-allowed-tables <LIST>` | `SAP_SQL_ALLOWED_TABLES` | *(empty = all)* | Comma-separated allowed table patterns for `RunSqlQuery` (supports `*` suffix, e.g. `T000,DD02*,TSTC`) |
+| `--sql-blocked-tables <LIST>` | `SAP_SQL_BLOCKED_TABLES` | *(empty)* | Comma-separated blocked table patterns for `RunSqlQuery` (supports `*` suffix, checked before allowlist, e.g. `PA0*,USR02`) |
 
 ## MCP Tools (19 Total)
 
@@ -111,7 +114,7 @@ All flags match [`src/config.rs`](src/config.rs):
 | `GetSource` | Read ABAP source code of a program, class (or class include: `definitions`, `implementations`, `macros`, `testclasses`), interface, function module, CDS view, or BDEF | `object_type` (required), `name` (required), `parent` (optional, for `FUNC`), `include` (optional, for `CLAS`) |
 | `GetWhereUsed` | Find where-used references of an ABAP object | `object_type` (required), `name` (required), `parent` (optional) |
 | `GetPackageContents` | List objects inside an ABAP package | `package_name` (required), `max_objects` (optional, default `200`) |
-| `RunSqlQuery` | Execute a read-only Open SQL `SELECT` query via ADT Data Preview (`datapreview/freestyle`) | `sql_query` (required), `row_number` (optional, default `100`) |
+| `RunSqlQuery` | Execute a read-only Open SQL `SELECT` query via ADT Data Preview (`datapreview/freestyle`); enforces `--sql-allowed-tables` / `--sql-blocked-tables` and is omitted under `--disable-sql` | `sql` (required), `row_number` (optional, default `100`) |
 | `ReadAdtUri` | Read any `/sap/bc/adt/...` resource via GET | `uri` (required), `accept` (optional) |
 | `SyntaxCheck` | Run ABAP syntax check (`abapCheckRun`) on saved or unsaved source code | `object_type` (required), `name` (required), `source` (optional), `parent` (optional), `version` (optional, default `active`) |
 | `GetInactiveObjects` | List currently inactive ABAP objects for the logged-in user | *(none)* |
@@ -119,8 +122,8 @@ All flags match [`src/config.rs`](src/config.rs):
 | `AtcListVariants` | List available ATC / Code Inspector check variants (custom `Z*`/`Y*` listed first) | `filter` (optional), `include_veri` (optional, default `false`) |
 | `AtcRunCheck` | Run an ATC check on an ABAP object or package and return findings enriched with source lines, syntax details, and `#EC`/`##` suppress hints | `object_name` (optional), `object_type` (optional), `object_uri` (optional), `check_variant` (optional), `max_verdicts` (optional, default `200`), `include_exempted` (optional, default `true`), `include_code_snippets` (optional, default `true`), `include_doc_hints` (optional, default `true`) |
 | `AtcGetWorklist` | Retrieve findings from an existing ATC worklist ID | `worklist_id` (required), `include_exempted` (optional, default `true`), `include_code_snippets` (optional, default `true`), `include_doc_hints` (optional, default `true`) |
-| `TransportList` | List transport requests from `E070`/`E07T` | `user` (optional), `status` (`D`/`R`/`ALL`, default `D`), `category` (`K`/`W`/`ALL`, default `ALL`), `filter` (optional), `max_results` (optional, default `50`) |
-| `TransportGet` | Inspect a transport request or task (metadata, tasks, `E071` objects, lock flags, inactive object warning) | `transport_number` (required), `include_inactive_check` (optional, default `true`) |
+| `TransportList` | List transport requests (`E070`/`E07T` SQL with automatic ADT CTS API fallback via `/sap/bc/adt/cts/transportrequests` and `/sap/bc/adt/cts/transports?_action=FIND`) | `user` (optional), `status` (`D`/`R`/`ALL`, default `D`), `category` (`K`/`W`/`ALL`, default `ALL`), `filter` (optional), `max_results` (optional, default `50`) |
+| `TransportGet` | Inspect a transport request or task (metadata, tasks, `E071` objects, lock flags, inactive check; includes ADT CTS REST fallback) | `transport_number` (required), `include_inactive_check` (optional, default `true`) |
 | `AtcRunTransport` | Run ATC across all ATC-checkable ABAP code objects inside a transport request or task before release | `transport_number` (required), `check_variant` (optional), `max_verdicts` (optional, default `500`), `include_exempted` (optional, default `true`), `include_code_snippets` (optional, default `true`), `include_doc_hints` (optional, default `true`) |
 | `EnhancementRead` | Read/dump customer `ENHO` hook implementations via optional SE24 `$TMP` classrun helper (`ZCL_ENH_SOURCE_RUN`) | `enho_name` (optional), `runner_class` (optional), `max_results` (optional, default `50`) |
 
@@ -177,8 +180,9 @@ Reuse **one binary** across multiple SAP systems (e.g., DEV with RFC write acces
       "command": "/path/to/sap-abap-mcp",
       "args": [
         "--env-path=/path/to/secrets/sap-qas.env",
-        "--connection-type=http",
-        "--readonly"
+        "--connection-type=rfc",
+        "--readonly",
+        "--disable-sql"
       ]
     }
   }

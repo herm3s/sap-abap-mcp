@@ -5,7 +5,7 @@ use crate::adt::atc::{
 use crate::adt::enho::{read_enhancements, update_enhancement, EnhoUpdateParams};
 use crate::adt::read::{
     get_inactive_objects, get_package_contents, get_source, get_where_used, read_adt_uri,
-    run_sql_query, search_objects, syntax_check,
+    run_sql_query_checked, search_objects, syntax_check,
 };
 use crate::adt::transport::{
     format_transport_detail, format_transport_list, get_transport, list_transports,
@@ -185,27 +185,6 @@ pub fn list_tools_definitions(cfg: &SapConfig) -> Vec<Value> {
                     }
                 },
                 "required": ["package_name"]
-            },
-            "annotations": ro
-        }),
-        json!({
-            "name": "RunSqlQuery",
-            "description": "Execute a read-only Open SQL SELECT query via ADT freestyle datapreview.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "sql": {
-                        "type": "string",
-                        "description": "Read-only Open SQL SELECT query (no semicolons or mutating keywords)."
-                    },
-                    "row_number": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 1000,
-                        "description": "Maximum rows to return (default: 100)."
-                    }
-                },
-                "required": ["sql"]
             },
             "annotations": ro
         }),
@@ -485,6 +464,30 @@ pub fn list_tools_definitions(cfg: &SapConfig) -> Vec<Value> {
         }),
     ];
 
+    if !cfg.disable_sql {
+        tools.push(json!({
+            "name": "RunSqlQuery",
+            "description": "Execute a read-only Open SQL SELECT query via ADT freestyle datapreview (subject to --sql-allowed-tables / --sql-blocked-tables).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sql": {
+                        "type": "string",
+                        "description": "Read-only Open SQL SELECT query (no semicolons or mutating keywords)."
+                    },
+                    "row_number": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 1000,
+                        "description": "Maximum rows to return (default: 100)."
+                    }
+                },
+                "required": ["sql"]
+            },
+            "annotations": ro
+        }));
+    }
+
     if !cfg.readonly {
         let wr = write_annotations();
         tools.push(json!({
@@ -714,7 +717,7 @@ async fn execute_tool(
         "RunSqlQuery" => {
             let sql = req_str(args, "sql")?;
             let row_number = opt_usize(args, "row_number", 100).clamp(1, 1000);
-            let rows = run_sql_query(t, sql, row_number).await?;
+            let rows = run_sql_query_checked(t, &cfg.sql_policy(), sql, row_number).await?;
             Ok(format_sql_rows(&rows))
         }
         "ReadAdtUri" => {
@@ -1202,6 +1205,9 @@ mod tests {
             timeout_secs: 30,
             enho_runner_class: "ZCL_ENH_SOURCE_RUN".to_string(),
             enable_enho_write: false,
+            disable_sql: false,
+            sql_allowed_tables: vec![],
+            sql_blocked_tables: vec![],
         }
     }
 
@@ -1287,6 +1293,7 @@ mod tests {
 
         let mut enho_rw_cfg = test_config(false);
         enho_rw_cfg.enable_enho_write = true;
+        enho_rw_cfg.disable_sql = true;
         let enho_resp: Value = serde_json::from_str(
             &handle_json_rpc_line(list_req, &transport, &enho_rw_cfg)
                 .await
@@ -1299,8 +1306,9 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(enho_names.len(), 19);
+        assert_eq!(enho_names.len(), 18);
         assert!(enho_names.contains(&"EnhancementUpdate"));
+        assert!(!enho_names.contains(&"RunSqlQuery"));
     }
 
     #[tokio::test]
@@ -1352,6 +1360,22 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("--enable-enho-write"));
+
+        // RunSqlQuery when --disable-sql is set returns isError: true
+        let mut no_sql_cfg = test_config(true);
+        no_sql_cfg.disable_sql = true;
+        let sql_req = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"RunSqlQuery","arguments":{"sql":"SELECT * FROM T000"}}}"#;
+        let sql_resp: Value = serde_json::from_str(
+            &handle_json_rpc_line(sql_req, &transport, &no_sql_cfg)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sql_resp["result"]["isError"], true);
+        assert!(sql_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("--disable-sql"));
 
         // Unknown tool returns isError: true
         let unknown_req = r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"DoesNotExist","arguments":{}}}"#;
