@@ -154,6 +154,7 @@ CLASS zcl_enh_source_run IMPLEMENTATION.
           lv_devclass TYPE devclass,
           lv_trkorr   TYPE trkorr,
           lr_tool     TYPE REF TO if_enh_tool,
+          lr_obj      TYPE REF TO if_enh_object, " 7.50: save/activate/lock API
           lr_hook     TYPE REF TO cl_enh_tool_hook_impl,
           lt_impls    TYPE enh_hook_impl_it,
           ls_impl     TYPE enh_hook_impl,
@@ -197,10 +198,11 @@ CLASS zcl_enh_source_run IMPLEMENTATION.
                     lock           = abap_true
                     run_dark       = abap_true ).
         lr_hook ?= lr_tool.
+        lr_obj  ?= lr_tool.
 
-        lv_devclass = lr_tool->get_devclass( ).
+        lv_devclass = lr_obj->get_devclass( ).
         IF ( lv_devclass IS INITIAL OR lv_devclass(1) <> '$' ) AND lv_trkorr IS INITIAL.
-          lr_tool->unlock( ).
+          lr_obj->unlock( ).
           io_out->write_text( |STATUS: ERROR| ).
           io_out->write_text( |REASON: Transport request (TRKORR) is required for ENHO { lv_name } in package { lv_devclass }.| ).
           RETURN.
@@ -217,14 +219,14 @@ CLASS zcl_enh_source_run IMPLEMENTATION.
         ENDLOOP.
 
         IF lv_found = abap_false.
-          lr_tool->unlock( ).
+          lr_obj->unlock( ).
           io_out->write_text( |STATUS: ERROR| ).
           io_out->write_text( |REASON: Hook FULL_NAME not found in { lv_name }: { iv_full_name }| ).
           RETURN.
         ENDIF.
 
         IF iv_dry_run = abap_true.
-          lr_tool->unlock( ).
+          lr_obj->unlock( ).
           io_out->write_text( |STATUS: DRY_RUN| ).
           io_out->write_text( |ENHO: { lv_name }| ).
           io_out->write_text( |PACKAGE: { lv_devclass }| ).
@@ -245,7 +247,7 @@ CLASS zcl_enh_source_run IMPLEMENTATION.
           spot             = ls_impl-spotname
           parent_full_name = ls_impl-parent_full_name ).
 
-        lr_tool->save(
+        lr_obj->save(
           EXPORTING
             run_dark = abap_true
           CHANGING
@@ -253,7 +255,7 @@ CLASS zcl_enh_source_run IMPLEMENTATION.
             trkorr   = lv_trkorr ).
 
         IF iv_activate = abap_true.
-          lr_tool->activate(
+          lr_obj->activate(
             EXPORTING
               run_dark = abap_true
             CHANGING
@@ -261,8 +263,8 @@ CLASS zcl_enh_source_run IMPLEMENTATION.
               trkorr   = lv_trkorr ).
         ENDIF.
 
-        IF lr_tool->is_locked( ) = abap_true.
-          lr_tool->unlock( ).
+        IF lr_obj->is_locked( ) = abap_true.
+          lr_obj->unlock( ).
         ENDIF.
 
         io_out->write_text( |STATUS: OK| ).
@@ -273,9 +275,9 @@ CLASS zcl_enh_source_run IMPLEMENTATION.
         io_out->write_text( |LINES: { lines( it_source ) }| ).
 
       CATCH cx_root INTO lx_err.
-        IF lr_tool IS BOUND AND lr_tool->is_locked( ) = abap_true.
+        IF lr_obj IS BOUND AND lr_obj->is_locked( ) = abap_true.
           TRY.
-              lr_tool->unlock( ).
+              lr_obj->unlock( ).
             CATCH cx_root.
               " Best-effort unlock during error recovery
           ENDTRY.

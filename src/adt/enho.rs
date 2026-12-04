@@ -1,4 +1,4 @@
-use crate::adt::{read, uri, write};
+use crate::adt::{read, uri, write, xml};
 use crate::config::{SafetyPolicy, SapConfig};
 use crate::error::{AppError, Result};
 use crate::transport::{AdtRequest, AdtTransport};
@@ -103,7 +103,34 @@ fn classrun_uri(runner_class: &str) -> Result<String> {
 /// with a blank spacer line (`line1\n\nline2`). When virtually every non-empty line is
 /// separated by blank spacer lines, collapse one spacer per gap so ABAP source lines
 /// remain readable without losing intentional extra blank lines.
+/// Returns true when every `&` in `raw` starts a well-formed XML entity, i.e. the
+/// output was HTML/XML-escaped by SAP (as `IF_OO_ADT_CLASSRUN` does on 7.50:
+/// `*&---` arrives as `*&amp;---`). Unescaped output (a bare `&`) is left untouched
+/// so literal `&lt;` text in ABAP source is never decoded by mistake.
+fn looks_xml_escaped(raw: &str) -> bool {
+    static ENTITY_RE: OnceLock<Regex> = OnceLock::new();
+    let re = ENTITY_RE.get_or_init(|| {
+        Regex::new(r"^&(?:amp|lt|gt|quot|apos|nbsp|ndash|mdash|#\d+|#[xX][0-9a-fA-F]+);")
+            .expect("entity regex must compile")
+    });
+    let mut saw_entity = false;
+    for (idx, _) in raw.match_indices('&') {
+        if !re.is_match(&raw[idx..]) {
+            return false;
+        }
+        saw_entity = true;
+    }
+    saw_entity
+}
+
 fn normalize_classrun_lines(raw: &str) -> Vec<String> {
+    let decoded;
+    let raw = if looks_xml_escaped(raw) {
+        decoded = xml::unescape_xml(raw);
+        decoded.as_str()
+    } else {
+        raw
+    };
     let normalized = raw.replace("\r\n", "\n");
     let lines: Vec<String> = normalized.split('\n').map(str::to_string).collect();
     if lines.len() < 4 {
@@ -736,6 +763,22 @@ ENDCLASS."#;
         assert_eq!(entries[1].name, "ZMY_ENH_TWO");
         assert_eq!(entries[1].hooks[0].position, r"\PR:SAPMF05A\EX:ENH_01\EI");
         assert_eq!(entries[1].hooks[0].extid, None);
+    }
+
+    #[test]
+    fn classrun_output_xml_entities_are_decoded() {
+        let raw = "=== ENHO ZENH_X ===\r\nPACKAGE: ZPKG\r\nOBJECT: PROG SAPMX PROGRAM: SAPMX\r\n--- POSITION: \\PR:SAPMX\\SE:END\\EI ---\r\n*&amp;----\r\n  IF a &lt; b.\r\n=== END ===";
+        let entries = parse_classrun_dump(raw);
+        let src = entries[0].hooks[0].source_lines.join("\n");
+        assert!(src.contains("*&----"), "got: {src}");
+        assert!(src.contains("IF a < b."), "got: {src}");
+    }
+
+    #[test]
+    fn classrun_output_with_bare_ampersand_is_not_decoded() {
+        assert!(!looks_xml_escaped("x & y &lt;"));
+        assert!(looks_xml_escaped("x &amp; y &lt; &#123;"));
+        assert!(!looks_xml_escaped("no entities"));
     }
 
     #[test]
