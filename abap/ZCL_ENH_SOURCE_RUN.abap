@@ -8,7 +8,8 @@ CLASS zcl_enh_source_run DEFINITION
 * Purpose      : Optional SAP ABAP helper for sap-abap-mcp:
 *                1) Read / dump customer source-code enhancements (ENHO)
 *                2) Update a hook implementation with safety guardrails
-*
+*----------------------------------------------------------------------*
+* Author       : Chetta.T
 * Setup (Manual in SE24):
 *   1. Open SE24 -> Create class ZCL_ENH_SOURCE_RUN (Public, Final)
 *   2. Assign to package $TMP (Local Object — NEVER transport to QAS/PRD)
