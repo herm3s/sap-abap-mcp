@@ -127,6 +127,8 @@ All flags match [`src/config.rs`](src/config.rs):
 | `AtcRunTransport` | Run ATC across all ATC-checkable ABAP code objects inside a transport request or task before release | `transport_number` (required), `check_variant` (optional), `max_verdicts` (optional, default `500`), `include_exempted` (optional, default `true`), `include_code_snippets` (optional, default `true`), `include_doc_hints` (optional, default `true`) |
 | `EnhancementRead` | Read/dump customer `ENHO` hook implementations via optional SE24 `$TMP` classrun helper (`ZCL_ENH_SOURCE_RUN`) | `enho_name` (optional), `runner_class` (optional), `max_results` (optional, default `50`) |
 
+> **⚠️ Data Privacy Warning (`RunSqlQuery`):** `RunSqlQuery` is **enabled by default** (read-only `SELECT` via ADT Data Preview), which means the AI client can query **any SAP table** that the configured `SAP_USERNAME` is authorized to read — including sensitive HR, financial, customer, or patient/PII data on systems containing real records. On QAS, PRD, or systems with real data, choose whether to disable SQL completely (`--disable-sql`) or restrict accessible tables (`--sql-allowed-tables` / `--sql-blocked-tables`) according to your security policy.
+
 ### Write & Activation Tools (2 Standard + 1 Opt-In ENHO — Omitted Under `--readonly`)
 
 | Tool | Description | Parameters |

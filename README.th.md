@@ -137,6 +137,8 @@ SAP_CONNECTION_TYPE=http
 | `AtcRunTransport` | รัน ATC ตรวจ ABAP Code Objects ทั้งหมดที่อยู่ใน Transport Request หรือ Task ก่อน Release | `transport_number` *(บังคับ)*, `check_variant`, `max_verdicts` *(ค่าเริ่มต้น `500`)*, `include_exempted`, `include_code_snippets`, `include_doc_hints` |
 | `EnhancementRead` | อ่าน/Dump โค้ดของ `ENHO` (Implicit/Explicit Enhancement) ผ่าน Helper Class (`ZCL_ENH_SOURCE_RUN`) ใน SE24 | `enho_name`, `runner_class`, `max_results` *(ค่าเริ่มต้น `50`)* |
 
+> **⚠️ คำเตือนด้านความเป็นส่วนตัวของข้อมูล (`RunSqlQuery`):** เครื่องมือ `RunSqlQuery` **เปิดใช้งานเป็นค่าเริ่มต้น** (อ่านอย่างเดียวด้วย `SELECT`) ทำให้ AI สามารถอ่านข้อมูลจาก **ทุกตารางใน SAP** ที่ User (`SAP_USERNAME`) มีสิทธิ์เข้าถึงได้ รวมถึงข้อมูลส่วนบุคคล, HR, การเงิน หรือข้อมูลผู้ป่วยในระบบที่มีข้อมูลจริง (เช่น QAS / PRD) แนะนำให้ผู้ใช้งานเลือกปิดด้วย `--disable-sql` หรือจำกัดสิทธิ์ด้วย `--sql-allowed-tables` / `--sql-blocked-tables` ตามความเหมาะสมของแต่ละระบบครับ
+
 ### 2. เครื่องมือเขียนและ Activate (2 ตัวหลัก + 1 ตัวเสริม ENHO — ถูกซ่อนและปิดใช้งานเมื่อใส่ `--readonly`)
 
 | ชื่อ Tool | หน้าที่ | พารามิเตอร์ |
