@@ -2,6 +2,7 @@ use crate::adt::atc::{
     format_atc_report, format_customizing, format_variants, get_customizing, get_worklist,
     list_variants, run_atc_check, run_atc_check_batch,
 };
+use crate::adt::enho::{read_enhancements, update_enhancement, EnhoUpdateParams};
 use crate::adt::read::{
     get_inactive_objects, get_package_contents, get_source, get_where_used, read_adt_uri,
     run_sql_query, search_objects, syntax_check,
@@ -87,8 +88,8 @@ fn write_annotations() -> Value {
     })
 }
 
-/// Build the MCP `tools/list` definition array respecting `readonly` mode.
-pub fn list_tools_definitions(readonly: bool) -> Vec<Value> {
+/// Build the MCP `tools/list` definition array respecting `readonly` and opt-in flags.
+pub fn list_tools_definitions(cfg: &SapConfig) -> Vec<Value> {
     let ro = read_only_annotations();
     let mut tools = vec![
         json!({
@@ -458,9 +459,33 @@ pub fn list_tools_definitions(readonly: bool) -> Vec<Value> {
             },
             "annotations": ro
         }),
+        json!({
+            "name": "EnhancementRead",
+            "description": "Read/dump customer ENHO source-code hook implementations via optional SE24 helper classrun (default: ZCL_ENH_SOURCE_RUN). Requires the helper class to be manually created in SE24 ($TMP).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "enho_name": {
+                        "type": "string",
+                        "description": "Optional ENHO name or substring filter. If omitted, returns a summary table of non-empty customer ENHO objects."
+                    },
+                    "runner_class": {
+                        "type": "string",
+                        "description": "Optional classrun helper class name (defaults to --enho-runner-class / ZCL_ENH_SOURCE_RUN)."
+                    },
+                    "max_results": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 200,
+                        "description": "Maximum ENHO items to return (default: 50 summary, max 20 full dumps)."
+                    }
+                }
+            },
+            "annotations": ro
+        }),
     ];
 
-    if !readonly {
+    if !cfg.readonly {
         let wr = write_annotations();
         tools.push(json!({
             "name": "WriteSource",
@@ -525,6 +550,53 @@ pub fn list_tools_definitions(readonly: bool) -> Vec<Value> {
                     }
                 },
                 "required": ["object_type", "name"]
+            },
+            "annotations": wr
+        }));
+    }
+
+    if cfg.enho_write_enabled() {
+        let wr = write_annotations();
+        tools.push(json!({
+            "name": "EnhancementUpdate",
+            "description": "DEV-ONLY opt-in tool (requires --enable-enho-write and SE24 $TMP helper ZCL_ENH_SOURCE_RUN). Updates an existing ENHO hook implementation source safely with dry_run=true default, SafetyPolicy checks, Transport enforcement, and automatic helper restore.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "enho_name": {
+                        "type": "string",
+                        "description": "Customer ENHO enhancement implementation name (Z*, Y*, or /.../)."
+                    },
+                    "full_name": {
+                        "type": "string",
+                        "description": "Exact hook FULL_NAME position (copied from EnhancementRead output)."
+                    },
+                    "source": {
+                        "type": "string",
+                        "description": "Replacement ABAP source code for the hook implementation."
+                    },
+                    "package": {
+                        "type": "string",
+                        "description": "Optional ENHO package name (auto-resolved from TADIR if omitted)."
+                    },
+                    "transport": {
+                        "type": "string",
+                        "description": "Workbench transport request number (required for non-local packages)."
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "Validate lock/package/hook position without saving changes (default: true)."
+                    },
+                    "activate": {
+                        "type": "boolean",
+                        "description": "Activate the ENHO after saving when dry_run=false (default: true)."
+                    },
+                    "runner_class": {
+                        "type": "string",
+                        "description": "Optional SE24 $TMP helper class name (defaults to --enho-runner-class / ZCL_ENH_SOURCE_RUN)."
+                    }
+                },
+                "required": ["enho_name", "full_name", "source"]
             },
             "annotations": wr
         }));
@@ -941,6 +1013,42 @@ async fn execute_tool(
                 )))
             }
         }
+        "EnhancementRead" => {
+            let enho_name = opt_str(args, "enho_name");
+            let runner = opt_str(args, "runner_class")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&cfg.enho_runner_class);
+            let max_results = opt_usize(args, "max_results", 50);
+            read_enhancements(t, runner, enho_name, max_results).await
+        }
+        "EnhancementUpdate" => {
+            let enho_name = req_str(args, "enho_name")?;
+            let full_name = req_str(args, "full_name")?;
+            let source = args.get("source").and_then(|v| v.as_str()).ok_or_else(|| {
+                AppError::Validation("Missing required parameter 'source'".into())
+            })?;
+            let package = opt_str(args, "package");
+            let transport = opt_str(args, "transport");
+            let dry_run = opt_bool(args, "dry_run", true);
+            let activate = opt_bool(args, "activate", true);
+            let runner_class = opt_str(args, "runner_class");
+            update_enhancement(
+                t,
+                cfg,
+                EnhoUpdateParams {
+                    enho_name,
+                    full_name,
+                    source,
+                    package,
+                    transport,
+                    dry_run,
+                    activate,
+                    runner_class,
+                },
+            )
+            .await
+        }
         other => Err(AppError::Validation(format!("Unknown tool: '{other}'"))),
     }
 }
@@ -986,7 +1094,7 @@ pub async fn handle_json_rpc_line(
         "tools/list" => JsonRpcResponse::ok(
             id,
             json!({
-                "tools": list_tools_definitions(config.readonly)
+                "tools": list_tools_definitions(config)
             }),
         ),
         "tools/call" => {
@@ -1092,6 +1200,8 @@ mod tests {
             require_transport: true,
             insecure: false,
             timeout_secs: 30,
+            enho_runner_class: "ZCL_ENH_SOURCE_RUN".to_string(),
+            enable_enho_write: false,
         }
     }
 
@@ -1148,11 +1258,13 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(ro_names.len(), 15);
+        assert_eq!(ro_names.len(), 16);
         assert!(!ro_names.contains(&"WriteSource"));
         assert!(!ro_names.contains(&"ActivateObject"));
+        assert!(!ro_names.contains(&"EnhancementUpdate"));
         assert!(ro_names.contains(&"SearchObject"));
         assert!(ro_names.contains(&"AtcRunTransport"));
+        assert!(ro_names.contains(&"EnhancementRead"));
 
         let rw_cfg = test_config(false);
         let rw_resp: Value = serde_json::from_str(
@@ -1167,9 +1279,28 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(rw_names.len(), 17);
+        assert_eq!(rw_names.len(), 18);
         assert!(rw_names.contains(&"WriteSource"));
         assert!(rw_names.contains(&"ActivateObject"));
+        assert!(rw_names.contains(&"EnhancementRead"));
+        assert!(!rw_names.contains(&"EnhancementUpdate"));
+
+        let mut enho_rw_cfg = test_config(false);
+        enho_rw_cfg.enable_enho_write = true;
+        let enho_resp: Value = serde_json::from_str(
+            &handle_json_rpc_line(list_req, &transport, &enho_rw_cfg)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let enho_names: Vec<&str> = enho_resp["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(enho_names.len(), 19);
+        assert!(enho_names.contains(&"EnhancementUpdate"));
     }
 
     #[tokio::test]
@@ -1207,8 +1338,23 @@ mod tests {
             .unwrap()
             .contains("--readonly"));
 
+        // EnhancementUpdate without --enable-enho-write returns isError: true
+        let rw_cfg = test_config(false);
+        let enho_req = r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"EnhancementUpdate","arguments":{"enho_name":"ZMY_ENH","full_name":"\\TY:CL\\ME:M\\SE:BEGIN\\EI","source":"DATA lv_x TYPE i."}}}"#;
+        let enho_resp: Value = serde_json::from_str(
+            &handle_json_rpc_line(enho_req, &transport, &rw_cfg)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(enho_resp["result"]["isError"], true);
+        assert!(enho_resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("--enable-enho-write"));
+
         // Unknown tool returns isError: true
-        let unknown_req = r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"DoesNotExist","arguments":{}}}"#;
+        let unknown_req = r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"DoesNotExist","arguments":{}}}"#;
         let unknown_resp: Value = serde_json::from_str(
             &handle_json_rpc_line(unknown_req, &transport, &cfg)
                 .await

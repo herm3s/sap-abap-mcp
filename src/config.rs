@@ -49,6 +49,18 @@ pub struct Cli {
     /// HTTP request timeout in seconds
     #[arg(long, default_value_t = 30)]
     pub timeout_secs: u64,
+
+    /// Optional ABAP helper class implementing IF_OO_ADT_CLASSRUN for EnhancementRead/EnhancementUpdate
+    #[arg(
+        long,
+        env = "SAP_ENHO_RUNNER_CLASS",
+        default_value = "ZCL_ENH_SOURCE_RUN"
+    )]
+    pub enho_runner_class: String,
+
+    /// Opt-in flag enabling EnhancementUpdate via the SE24 $TMP helper classrun (DEV only)
+    #[arg(long, default_value_t = false)]
+    pub enable_enho_write: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -65,6 +77,8 @@ pub struct SapConfig {
     pub require_transport: bool,
     pub insecure: bool,
     pub timeout_secs: u64,
+    pub enho_runner_class: String,
+    pub enable_enho_write: bool,
 }
 
 impl SapConfig {
@@ -157,6 +171,15 @@ impl SapConfig {
             .filter(|s| !s.is_empty())
             .collect();
 
+        let enho_runner_class = {
+            let trimmed = cli.enho_runner_class.trim().to_ascii_uppercase();
+            if trimmed.is_empty() {
+                "ZCL_ENH_SOURCE_RUN".to_string()
+            } else {
+                trimmed
+            }
+        };
+
         Ok(Self {
             url,
             client,
@@ -170,6 +193,8 @@ impl SapConfig {
             require_transport: cli.require_transport,
             insecure: cli.insecure,
             timeout_secs: cli.timeout_secs.max(1),
+            enho_runner_class,
+            enable_enho_write: cli.enable_enho_write,
         })
     }
 
@@ -188,6 +213,10 @@ impl SapConfig {
             write_packages: self.write_packages.clone(),
             require_transport: self.require_transport,
         }
+    }
+
+    pub fn enho_write_enabled(&self) -> bool {
+        self.enable_enho_write && !self.readonly
     }
 }
 

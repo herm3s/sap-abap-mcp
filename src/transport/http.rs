@@ -330,6 +330,8 @@ mod tests {
             require_transport: true,
             insecure: false,
             timeout_secs: 5,
+            enho_runner_class: "ZCL_ENH_SOURCE_RUN".into(),
+            enable_enho_write: false,
         }
     }
 

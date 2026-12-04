@@ -98,10 +98,12 @@ All flags match [`src/config.rs`](src/config.rs):
 | `--require-transport <true\|false>` | — | `true` | Require a transport request number for non-local (non-`$`) packages |
 | `--insecure` | — | `false` | Skip TLS certificate verification for self-signed HTTPS SAP servers |
 | `--timeout-secs <N>` | — | `30` | HTTP request timeout in seconds (minimum `1`) |
+| `--enho-runner-class <NAME>` | `SAP_ENHO_RUNNER_CLASS` | `ZCL_ENH_SOURCE_RUN` | Optional SE24 `$TMP` helper class implementing `IF_OO_ADT_CLASSRUN` for `EnhancementRead` / `EnhancementUpdate` |
+| `--enable-enho-write` | — | `false` | Opt-in flag to expose `EnhancementUpdate` (DEV systems only; ignored if `--readonly` is set) |
 
-## MCP Tools (17 Total)
+## MCP Tools (19 Total)
 
-### Read-Only, Search, ATC & Transport Tools (15 — Always Registered)
+### Read-Only, Search, ATC & Transport Tools (16 — Always Registered)
 
 | Tool | Description | Parameters |
 |---|---|---|
@@ -120,13 +122,37 @@ All flags match [`src/config.rs`](src/config.rs):
 | `TransportList` | List transport requests from `E070`/`E07T` | `user` (optional), `status` (`D`/`R`/`ALL`, default `D`), `category` (`K`/`W`/`ALL`, default `ALL`), `filter` (optional), `max_results` (optional, default `50`) |
 | `TransportGet` | Inspect a transport request or task (metadata, tasks, `E071` objects, lock flags, inactive object warning) | `transport_number` (required), `include_inactive_check` (optional, default `true`) |
 | `AtcRunTransport` | Run ATC across all ATC-checkable ABAP code objects inside a transport request or task before release | `transport_number` (required), `check_variant` (optional), `max_verdicts` (optional, default `500`), `include_exempted` (optional, default `true`), `include_code_snippets` (optional, default `true`), `include_doc_hints` (optional, default `true`) |
+| `EnhancementRead` | Read/dump customer `ENHO` hook implementations via optional SE24 `$TMP` classrun helper (`ZCL_ENH_SOURCE_RUN`) | `enho_name` (optional), `runner_class` (optional), `max_results` (optional, default `50`) |
 
-### Write & Activation Tools (2 — Omitted When `--readonly` Is Set)
+### Write & Activation Tools (2 Standard + 1 Opt-In ENHO — Omitted Under `--readonly`)
 
 | Tool | Description | Parameters |
 |---|---|---|
 | `WriteSource` | Safely write ABAP source (`SafetyPolicy::check_write` -> `SyntaxCheck` -> `LOCK` -> `PUT` -> guaranteed `UNLOCK` -> optional `ACTIVATE`) | `object_type` (required), `name` (required), `source` (required), `package` (optional), `transport` (optional), `activate` (optional, default `true`), `parent` (optional), `include` (optional) |
 | `ActivateObject` | Activate an inactive ABAP object (gated by `SafetyPolicy`) | `object_type` (required), `name` (required), `transport` (optional), `parent` (optional) |
+| `EnhancementUpdate` *(opt-in: `--enable-enho-write`)* | DEV-only tool to update an existing `ENHO` hook implementation via `$TMP` `ZCL_ENH_SOURCE_RUN` with `dry_run=true` default, `SafetyPolicy` checks, TR enforcement, and guaranteed runner restore | `enho_name` (required), `full_name` (required), `source` (required), `package` (optional), `transport` (optional), `dry_run` (optional, default `true`), `activate` (optional, default `true`), `runner_class` (optional) |
+
+## Optional: Source-Code Enhancement (`ENHO`) Read & Edit via `ZCL_ENH_SOURCE_RUN`
+
+Standard SAP ADT APIs do not provide direct source-code PUT editing for implicit/explicit `ENHO` hook implementations. To support inspecting and updating `ENHO` hooks cleanly, this repository ships [`abap/ZCL_ENH_SOURCE_RUN.abap`](abap/ZCL_ENH_SOURCE_RUN.abap).
+
+### Manual Setup Required in SE24
+
+> **Important:** `ZCL_ENH_SOURCE_RUN` is **NOT automatically installed** on your SAP system. All other 15 tools (`SearchObject`, `GetSource`, `AtcRunCheck`, `WriteSource`, etc.) work without it, but `EnhancementRead` and `EnhancementUpdate` require you to create the helper class yourself first:
+
+1. Open transaction **`SE24`** in your **DEV** SAP GUI.
+2. Create class **`ZCL_ENH_SOURCE_RUN`** (`Public`, `Final`) and save it in package **`$TMP` (Local Object)** — **never assign it to a transportable package or transport it to QAS/PRD**.
+3. Switch to **Source Code-Based** editor mode, paste the entire contents of [`abap/ZCL_ENH_SOURCE_RUN.abap`](abap/ZCL_ENH_SOURCE_RUN.abap), **Save**, and **Activate** (`Ctrl+F3`).
+4. Verify in read-only mode by asking your AI client to run `EnhancementRead`.
+
+### Critical Safety Warnings Before Enabling `--enable-enho-write`
+
+- **DEV systems only:** Never enable `--enable-enho-write` or install `ZCL_ENH_SOURCE_RUN` on QAS or PRD.
+- **Direct impact on SAP standard programs:** `ENHO` hook code is injected inside standard SAP programs/classes. A syntax error or bad runtime change inside an `ENHO` can trigger short dumps in standard SAP transactions (e.g., ME21N, MIGO, VA01). Always start with `dry_run: true` (the default), inspect the diff carefully, run syntax/ATC checks, and test in SAP GUI immediately after activation.
+- **Strict `$TMP` requirement:** `EnhancementUpdate` refuses to run if `ZCL_ENH_SOURCE_RUN` is in any package other than `$*` (to prevent temporary dispatch code from ever entering a Transport Request).
+- **Avoid concurrent ENHO updates on the same class:** Two simultaneous `EnhancementUpdate` calls sharing the same `ZCL_ENH_SOURCE_RUN` class can race. If multiple developers share a DEV client, give each developer their own `$TMP` class (e.g. `--enho-runner-class=ZCL_ENH_SOURCE_RUN_DEV1`).
+- **Automatic restore guardrail:** `EnhancementUpdate` patches only between `*>>MCP_DISPATCH_START` and `*<<MCP_DISPATCH_END`, runs `IF_OO_ADT_CLASSRUN`, and **unconditionally restores `dump_all( out ).`** afterward. If a catastrophic network drop interrupts restoration, reset those markers manually in SE24.
+- **Clean Core recommendation:** For new enhancements, create the `ENHO` once in SAP GUI calling a single method on a `ZCL_*` class, then maintain business logic in normal ABAP classes via `WriteSource`.
 
 ## Client Configuration Examples
 

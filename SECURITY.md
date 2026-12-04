@@ -25,6 +25,10 @@ This server provides built-in guardrails in `SafetyPolicy` (`src/config.rs`) tha
   - Restrict target packages with `--write-packages` (default: `Z*,Y*,$TMP`). Narrow this further (for example `--write-packages=ZMYPROJ*,$TMP`) to prevent unintended edits to unrelated customer packages.
   - Keep `--require-transport=true` (the default) so transportable packages require an explicit transport request number.
   - Standard SAP objects outside customer namespaces (`Z*`, `Y*`, `/.../`) are always blocked from modification.
+- **Optional `ENHO` Helper (`ZCL_ENH_SOURCE_RUN` & `--enable-enho-write`):**
+  - Keep `--enable-enho-write` **off** (default) unless explicitly working on a DEV system with `ZCL_ENH_SOURCE_RUN` manually created in **`$TMP`** only.
+  - Never transport `ZCL_ENH_SOURCE_RUN` to QAS or Production systems.
+  - Both `--readonly` and standard `SafetyPolicy` (package allowlist, `Z*`/`Y*`/`/.../` namespace enforcement, required transport) still apply before any `EnhancementUpdate` runs.
 
 ## Reporting a Vulnerability
 

@@ -106,12 +106,14 @@ SAP_CONNECTION_TYPE=http
 | `--require-transport <true\|false>` | — | `true` | บังคับระบุ Transport Request เมื่อแก้ไข Object ใน Package ที่ไม่ใช่ `$` |
 | `--insecure` | — | `false` | ข้ามการตรวจสอบ TLS Certificate สำหรับ SAP HTTPS ที่ใช้ Self-signed |
 | `--timeout-secs <N>` | — | `30` | Timeout ของคำขอ HTTP เป็นวินาที (ขั้นต่ำ `1`) |
+| `--enho-runner-class <NAME>` | `SAP_ENHO_RUNNER_CLASS` | `ZCL_ENH_SOURCE_RUN` | ชื่อ ABAP helper class (`$TMP`, `IF_OO_ADT_CLASSRUN`) สำหรับ `EnhancementRead` / `EnhancementUpdate` |
+| `--enable-enho-write` | — | `false` | Flag แบบ opt-in เพื่อเปิดใช้งาน `EnhancementUpdate` (ใช้เฉพาะ DEV เท่านั้น และจะถูกปิดเสมอถ้าใส่ `--readonly`) |
 
 ---
 
-## รายการ MCP Tools ทั้ง 17 ตัว
+## รายการ MCP Tools ทั้ง 19 ตัว
 
-### 1. เครื่องมืออ่าน ค้นหา ตรวจ ATC และ Transport (15 ตัว — เปิดใช้งานเสมอ)
+### 1. เครื่องมืออ่าน ค้นหา ตรวจ ATC และ Transport (16 ตัว — เปิดใช้งานเสมอ)
 
 | ชื่อ Tool | หน้าที่ | พารามิเตอร์ |
 |---|---|---|
@@ -130,13 +132,42 @@ SAP_CONNECTION_TYPE=http
 | `TransportList` | ค้นหารายการ Transport Request จากตาราง `E070`/`E07T` | `user`, `status` (`D`/`R`/`ALL`, ค่าเริ่มต้น `D`), `category` (`K`/`W`/`ALL`, ค่าเริ่มต้น `ALL`), `filter`, `max_results` *(ค่าเริ่มต้น `50`)* |
 | `TransportGet` | ดูรายละเอียด Transport Request หรือ Task (Header, Tasks, `E071` Objects, Lock และเตือน Object ที่ Inactive) | `transport_number` *(บังคับ)*, `include_inactive_check` *(ค่าเริ่มต้น `true`)* |
 | `AtcRunTransport` | รัน ATC ตรวจ ABAP Code Objects ทั้งหมดที่อยู่ใน Transport Request หรือ Task ก่อน Release | `transport_number` *(บังคับ)*, `check_variant`, `max_verdicts` *(ค่าเริ่มต้น `500`)*, `include_exempted`, `include_code_snippets`, `include_doc_hints` |
+| `EnhancementRead` | อ่าน/Dump โค้ดของ `ENHO` (Implicit/Explicit Enhancement) ผ่าน Helper Class (`ZCL_ENH_SOURCE_RUN`) ใน SE24 | `enho_name`, `runner_class`, `max_results` *(ค่าเริ่มต้น `50`)* |
 
-### 2. เครื่องมือเขียนและ Activate (2 ตัว — ถูกซ่อนและปิดใช้งานเมื่อใส่ `--readonly`)
+### 2. เครื่องมือเขียนและ Activate (2 ตัวหลัก + 1 ตัวเสริม ENHO — ถูกซ่อนและปิดใช้งานเมื่อใส่ `--readonly`)
 
 | ชื่อ Tool | หน้าที่ | พารามิเตอร์ |
 |---|---|---|
 | `WriteSource` | บันทึก ABAP Source อย่างปลอดภัย (`SafetyPolicy` -> `SyntaxCheck` -> `LOCK` -> `PUT` -> `UNLOCK` อัตโนมัติ -> Activate ตามกำหนด) | `object_type` *(บังคับ)*, `name` *(บังคับ)*, `source` *(บังคับ)*, `package`, `transport`, `activate` *(ค่าเริ่มต้น `true`)*, `parent`, `include` |
 | `ActivateObject` | สั่ง Activate ABAP Object ที่ยัง Inactive (ตรวจสอบผ่าน `SafetyPolicy` ก่อนเสมอ) | `object_type` *(บังคับ)*, `name` *(บังคับ)*, `transport`, `parent` |
+| `EnhancementUpdate` *(opt-in: `--enable-enho-write`)* | แก้ไขโค้ด `ENHO` Hook Implementation บนเครื่อง DEV ผ่าน `ZCL_ENH_SOURCE_RUN` (ค่าเริ่มต้น `dry_run=true`, ตรวจ SafetyPolicy + บังคับ TR + คืนค่ารหัส class ให้อัตโนมัติเสมอ) | `enho_name` *(บังคับ)*, `full_name` *(บังคับ)*, `source` *(บังคับ)*, `package`, `transport`, `dry_run` *(ค่าเริ่มต้น `true`)*, `activate` *(ค่าเริ่มต้น `true`)*, `runner_class` |
+
+---
+
+## เสริม (Optional): การดูและแก้ Source-Code Enhancement (`ENHO`) ผ่าน `ZCL_ENH_SOURCE_RUN`
+
+โดยปกติ SAP ADT ไม่มี REST endpoint สำหรับแก้ Source Code ของ Implicit/Explicit `ENHO` โดยตรง โปรเจกต์นี้จึงเตรียมไฟล์ ABAP ต้นแบบ [`abap/ZCL_ENH_SOURCE_RUN.abap`](abap/ZCL_ENH_SOURCE_RUN.abap) ไว้ให้ใช้คู่กับ `EnhancementRead` และ `EnhancementUpdate`
+
+### ขั้นตอนเตรียม Class ที่ SE24 เอง (จำเป็นต้องทำก่อนใช้ฟังก์ชันนี้)
+
+> **สำคัญ:** MCP **ไม่ได้สร้าง Class `ZCL_ENH_SOURCE_RUN` บน SAP ให้อัตโนมัติ** ถ้ายังไม่ได้สร้าง Class นี้ Tool อื่นๆ อีก 15 ตัว (`SearchObject`, `GetSource`, `AtcRunCheck`, `WriteSource` ฯลฯ) ยังทำงานได้ตามปกติ ยกเว้น `EnhancementRead` และ `EnhancementUpdate`
+
+1. เปิด Transaction **`SE24`** บนเครื่อง **DEV**
+2. สร้าง Class ชื่อ **`ZCL_ENH_SOURCE_RUN`** (`Public`, `Final`) และบันทึกไว้ใน Package **`$TMP` (Local Object) เท่านั้น — ห้ามผูก Transport และห้ามส่งขึ้น QAS/PRD เด็ดขาด**
+3. กดสลับเป็นโหมด **Source Code-Based** แล้ววางโค้ดทั้งหมดจากไฟล์ [`abap/ZCL_ENH_SOURCE_RUN.abap`](abap/ZCL_ENH_SOURCE_RUN.abap)
+4. กด **Save** และ **Activate (`Ctrl+F3`)**
+5. ทดสอบเรียก `EnhancementRead` (อ่านอย่างเดียว) เพื่อยืนยันว่าเชื่อมต่อสำเร็จ
+
+### ข้อควรระวังสำคัญมากก่อนเปิดใช้งาน (`--enable-enho-write`)
+
+- **ใช้บนเครื่อง DEV เท่านั้น:** ห้ามใส่ `--enable-enho-write` และห้ามนำ `ZCL_ENH_SOURCE_RUN` ขึ้น QAS หรือ PRD โดยเด็ดขาด
+- **ความเสี่ยงต่อโปรแกรม Standard ของ SAP:** โค้ดใน `ENHO` ถูกแทรกเข้าไปทำงานใน Transaction/โปรแกรมมาตรฐานของ SAP หากแก้โค้ดผิด syntax หรือเกิด runtime error อาจทำให้ SAP Standard **Short Dump** ทันที จึงควร:
+  1. รันด้วย **`dry_run: true`** (ค่าเริ่มต้น) ทุกครั้งเพื่อตรวจ `ENHO`, `EXTID`, `POSITION` และจำนวนบรรทัดก่อนเขียนจริง
+  2. ทดสอบรัน Transaction จริงใน SAP GUI และรัน `AtcRunCheck` / Syntax Check หลังแก้ไขทุกครั้ง
+- **บังคับอยู่แค่ใน `$TMP`:** ตัว MCP จะบล็อกทันทีหากพบว่า `ZCL_ENH_SOURCE_RUN` อยู่ใน Package อื่นที่ไม่ใช่ `$*` เพื่อป้องกันโค้ดชั่วคราวหลุดเข้า Transport Request
+- **ห้ามรัน `EnhancementUpdate` ชนกันหลายคนพร้อมกัน:** เนื่องจาก MCP แก้โค้ดใน `ZCL_ENH_SOURCE_RUN` ชั่วคราวระหว่าง marker `*>>MCP_DISPATCH_START` ... `*<<MCP_DISPATCH_END` หากมีนักพัฒนาหลายคนใช้พร้อมกันบนเครื่อง DEV เดียวกัน แนะนำให้ตั้งชื่อแยกต่อคนด้วย `--enho-runner-class=ZCL_ENH_SOURCE_RUN_DEV1`
+- **การคืนค่าอัตโนมัติ (Guaranteed Restore):** หลังรัน `EnhancementUpdate` เสร็จ (หรือแม้เกิด error ระหว่างรัน) MCP จะคืนค่า `ZCL_ENH_SOURCE_RUN` กลับเป็นโหมดอ่าน `dump_all( out ).` ให้ทันที แต่หากเน็ตตัดขาดกลางคัน ให้เข้าไปรีเซ็ตช่วง `*>>MCP_DISPATCH_START` ใน `SE24` ด้วยตนเอง
+- **แนวทาง Clean Core ที่แนะนำ:** สำหรับงานพัฒนาใหม่ แนะนำให้สร้าง `ENHO` ใน SAP GUI แค่ 1–2 บรรทัดเรียกไปยัง **`ZCL_...`** แล้วเขียน Logic ทั้งหมดใน Class ปกติ เพื่อให้ AI แก้ไขผ่าน `WriteSource` ได้อย่างปลอดภัยที่สุดครับ
 
 ---
 
